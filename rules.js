@@ -6,6 +6,7 @@
   const t = (s, r) => s * 6 + r;
   const DULLE = t(H, TEN), CQ = t(C, Q), SQ = t(S, Q), FOX = t(D, A), D10 = t(D, TEN);
   const QUEENS = [0, 1, 2, 3].map(s => t(s, Q)), TOP = [DULLE, CQ, SQ], HIGH = [DULLE, ...QUEENS];
+  const LOW = [0, 1, 2, 3].map(s => t(s, J)).concat([FOX, D10, t(D, K)]);   // jacks and diamonds
 
   function ctx(v, legal) {
     const f = v.facts, p = v.turn, cls = f.cls, cards = legal.filter(a => a < ACT_ANN), anns = legal.filter(a => a > ACT_ANN);
@@ -94,6 +95,8 @@
       const first = c.tricks.find(tr => c.cls[tr.cards[0] >> 1] === lc);
       if (first.cards.some(x => c.cls[x >> 1] !== lc)) return null;
       return split(c.cards, TOP); },
+    N4: c => c.ask || c.pos === 1 || c.partner === null || c.seats[c.winner(c.trick)] !== c.partner ? null : split(c.cards, [DULLE]),
+    N5: c => c.ask || c.pos !== 1 ? null : gb(c.by(x => !c.trump(x)), c.cards.filter(a => LOW.includes(a >> 1))),
     D16b: c => { const r = annRule(c, 1, true); if (!r || c.estimate() >= (c.party === 1 ? 75 : 85)) return null; return gb(r.passes, r.a); },
     D17: c => { const r = annRule(c, 1, false); return r ? gb(r.passes, r.a) : null; },
     D18b: c => { const r = annRule(c, 2, true); if (!r || c.estimate() >= (c.party === 1 ? 78 : 68)) return null; return gb(r.passes, r.a); },
@@ -102,7 +105,7 @@
   };
   // what the coach shows: the guide's words, the source, and what our test measured (docs/rules-check.md; Δ = points per
   // game for the best rule-following move vs the best rule-breaking move, by coach / search; bot = how often the bot follows)
-  const DOKO = 'Kleine Dokoschule', STONI = 'Stonis „20 goldene Regeln“, Fuchstreff-Forum, sinngemäß';
+  const BOT = 'aus unseren Bot-Daten gefunden, keine Lehrbuch-Regel', DOKO = 'Kleine Dokoschule', STONI = 'Stonis „20 goldene Regeln“, Fuchstreff-Forum, sinngemäß';
   const INFO = {
     D1a: { src: DOKO, text: 'Das Trumpfausspiel empfiehlt sich eher bei ausgesprochen guten Blättern.', bot: 79, d: [0.14, 0.47] },
     S1a: { src: STONI, text: 'Spiel zuerst Fehl aus – Trumpf nur mit sehr starkem Blatt (8 Trumpf oder eine Farbe frei).', bot: 93, d: [0.74, 1.76] },
@@ -120,6 +123,8 @@
     S13: { src: STONI, text: 'Nimm deinem Partner keinen Stich ab.', bot: 82, d: [0.73, null], note: 'gilt an Position 4; an Position 2–3 bei Fehl ist Übernehmen eher besser' },
     S16: { src: STONI, text: 'An Position 2 bei Trumpf klein bleiben – keine Dulle oder Dame vor den Partner.', bot: 66, d: [0.18, 0.17] },
     S20: { src: STONI, text: 'Lief die erste Runde einer Fehlfarbe normal, sticht man die zweite nicht mit Dulle, Alter oder Blauer.', bot: 69, d: [0.26, 0.45] },
+    N4: { src: BOT, text: 'Keine Dulle auf einen Stich, den dein Partner schon hält.', bot: 84, d: [0.64, 0.77] },
+    N5: { src: BOT, text: 'Beim Ausspielen lieber Fehl als einen kleinen Trumpf (Bube, Karo).', bot: 68, d: [0.23, 0.57], note: 'gilt vor allem in den ersten beiden Stichen' },
     D16b: { src: DOKO, text: 'Erst ab voraussichtlich 75 eigenen Augen (Re) bzw. 85 (Kontra) hast du eine Ansage.', bot: 92, d: [0.84, null] },
     D17: { src: DOKO, text: 'Eine Ansage erfolgt zum letztmöglichen Zeitpunkt.', bot: 98, d: [0.69, null] },
     D18b: { src: DOKO, text: 'Für „keine 90“ solltest du als Re eigene 75–80, als Kontra 65–70 Augen zusätzlich zur Ansage deines Partners mitbringen.', bot: 98, d: [3.29, null] },
