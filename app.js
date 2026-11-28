@@ -64,7 +64,7 @@ let peer = null, roomCode = '', remote = [null, null, null, null];
 // ---- bots (web worker, main-thread fallback) ------------------------------------------------------
 let worker = null, botWaiting = null, botReq = 0, botTimer = 0;
 try {
-  worker = new Worker('worker.js?v=36');
+  worker = new Worker('worker.js?v=37');
   worker.onmessage = e => ('coach' in e.data || 'q' in e.data || 'review' in e.data || 'preds' in e.data ? ('coach' in e.data && gotCoach(e.data), 'q' in e.data && gotQ(e.data), 'review' in e.data && gotReview(e.data), 'preds' in e.data && gotSignals(e.data)) : e.data.err ? workerBroken(e.data.err) : botWaiting && botWaiting(e.data));
   worker.onerror = e => { if (e.preventDefault) e.preventDefault(); workerBroken(e.message || 'worker error'); };
 } catch (e) { worker = null; }
@@ -229,11 +229,43 @@ function partnerTxt(q, f, P, seat) {   // "sicher dein Partner" / "wohl Gegner (
   if (!P || f.team[seat] === null) return '';
   const t = P.team(q); return t >= 0.5 ? `wohl dein Partner (${pct(t)})` : `wohl Gegner (${pct(1 - t)})`;
 }
+// trick chance per card type, facts first (head: P.trick): when none of my cards beats the trick's current winner, my
+// card does not change who wins it → one chance for all (same = true); at position 4 the winner is known once the card
+// is chosen → 100 % / 0 % (or the partner chance while the parties are open)
+function trickOdds(v, f, legal, P, seat) {
+  const types = [...new Set(ratedCards(legal).map(i => legal[i] >> 1))], idOf = t => legal.find(a => a < E.ACT_ANN && a >> 1 === t);
+  const last = v.tricks.length === v.handSize - 1, odds = {};
+  const side = q => q === seat ? 1 : f.team[q] !== null && f.team[seat] !== null ? (f.team[q] === f.team[seat] ? 1 : 0) : P && f.team[seat] !== null ? P.team(q) : null;
+  const wins = t => E.trickWinnerIdx(v, [...v.trick, idOf(t)], last) === v.trick.length;
+  // a card that wins now and that no card still out can beat (e.g. the Schweinchen, the last high trump): certain
+  const sure = t => { const id = idOf(t); if (!wins(t)) return false;
+    for (let x = 0; x < 24; x++) if (f.unseen[x] > 0) { const xi = x * 2 === id ? x * 2 + 1 : x * 2;
+      if (E.trickWinnerIdx(v, [...v.trick, id, xi], last) !== v.trick.length) return false; }
+    return true; };
+  if (v.trick.length === 3) for (const t of types) { const s = side((v.leader + E.trickWinnerIdx(v, [...v.trick, idOf(t)], last)) % 4); odds[t] = s !== null ? s : P ? P.trick(t) : null; }
+  else if (v.trick.length && !types.some(wins)) {
+    const xs = P ? types.map(t => P.trick(t)) : [], avg = xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+    types.forEach(t => { odds[t] = avg; }); return { odds, same: true, types };
+  } else {
+    types.forEach(t => { odds[t] = v.trick.length < 3 && sure(t) ? 1 : P ? P.trick(t) : null; });
+    // cards that don't take the trick now all leave it to the players after me: one chance for them (the head alone
+    // still differs by ~5 points there, see docs/coach-plan.md, v37)
+    const lose = v.trick.length ? types.filter(t => !wins(t)) : [];
+    if (P && lose.length > 1) { const avg = lose.reduce((x, t) => x + P.trick(t), 0) / lose.length; lose.forEach(t => { odds[t] = avg; }); }
+  }
+  return { odds, same: false, types, sure };
+}
+function trickLineHTML(it, v, seat) {
+  const O = trickOdds(v, v.facts, it.legal, predOf(it.pred, v.facts, seat, v.gameType), seat);
+  if (O.same) return `<p class="hint">Stich für deine Partei: ${O.odds[O.types[0]] !== null ? pct(O.odds[O.types[0]]) : '?'} – egal, welche Karte du legst</p>`;
+  return `<p class="hint">Stich für deine Partei: ${O.types.slice().sort((x, y) => O.odds[y] - O.odds[x]).map(t => `${E.cardName(t * 2)} ${pct(O.odds[t])}`).join(' · ')}</p>`;
+}
 // "why" for a card that cost something: who holds the trick and its points, the trick odds of my card vs the coach's,
 // points given away or smeared, and higher cards still out (facts first, then the heads)
 function whyHTML(it, v, f, p, seat, names) {
   if (it.type !== 'card' || it.forced || it.cost < 0.25 || it.best === undefined || (it.best >> 1) === (it.a >> 1)) return '';
   const P = p ? predOf(p, f, seat, v.gameType) : null, a = it.a >> 1, b = it.best >> 1, L = [];
+  const O = trickOdds(v, f, it.legal, P, seat), tp = t => O.odds[t] !== undefined && O.odds[t] !== null ? O.odds[t] : P ? P.trick(t) : null;
   const whoTxt = t => { if (!P || p.length < 203) return ''; const w = P.who(t), q = w.indexOf(Math.max(...w));
     return w[q] >= 0.4 ? ` (der Stich geht wohl an ${q === seat ? 'dich' : esc(names[q])}, ${pct(Math.min(0.99, w[q]))})` : ''; };
   if (v.trick.length) {
@@ -241,12 +273,19 @@ function whyHTML(it, v, f, p, seat, names) {
     L.push(`Den Stich (bisher ${pts} Augen) hält gerade ${esc(names[w])}${pt ? ` – ${pt}` : ''}.`);
   }
   const toPartner = v.trick.length > 0 && w !== seat && (f.team[w] !== null && f.team[seat] !== null ? f.team[w] === f.team[seat] : P && f.team[seat] !== null && P.team(w) >= 0.5);
-  if (P && cardPts(it.best) - cardPts(it.a) >= 7 && P.trick(b) >= 0.65)
-    L.push(`${toPartner ? 'Schmieren: ' : ''}${E.cardName(it.best)} bringt ${cardPts(it.best)} Augen in einen Stich, den deine Partei zu ${pct(P.trick(b))} gewinnt (${E.cardName(it.a)} nur ${cardPts(it.a)}).`);
-  else if (P && cardPts(it.a) - cardPts(it.best) >= 7 && P.trick(a) < 0.4)
-    L.push(`${E.cardName(it.a)} gibt ${cardPts(it.a)} Augen in einen Stich, den deine Partei nur zu ${pct(P.trick(a))} gewinnt – ${E.cardName(it.best)} kostet ${cardPts(it.best)}.`);
-  else if (P && P.trick(b) - P.trick(a) >= 0.15) L.push(`Mit ${E.cardName(it.best)} gewinnt deine Partei diesen Stich zu ${pct(P.trick(b))}${whoTxt(b)}, mit ${E.cardName(it.a)} nur zu ${pct(P.trick(a))}${whoTxt(a)}.`);
-  else if (P && P.trick(a) - P.trick(b) >= 0.15) L.push(`Mit ${E.cardName(it.a)} gewinnt deine Partei diesen Stich eher (${pct(P.trick(a))} statt ${pct(P.trick(b))}) – der Vorteil von ${E.cardName(it.best)} liegt also später im Spiel.`);
+  const ord = t => f.trumps.indexOf(t);   // trump rank (0 = highest)
+  if (O.same) {   // facts: my card does not decide this trick
+    L.push(`Keine deiner Karten schlägt ${E.cardName(v.trick[E.trickWinnerIdx(v, v.trick, v.tricks.length === v.handSize - 1)])} – welche du legst, ändert an diesem Stich nichts${tp(a) !== null ? ` (deine Partei gewinnt ihn zu ${pct(tp(a))}, je nachdem, was nach dir kommt)` : ''}.`);
+    if (ord(a) >= 0 && ord(b) >= 0 && ord(a) < ord(b) && cardPts(it.a) <= cardPts(it.best) + 1) L.push(`${E.cardName(it.a)} ist höher als ${E.cardName(it.best)} – die höhere Karte hebst du besser für später auf.`);
+  }
+  // first the trick itself (a clear difference in the chance to win it), then the Augen (only if the chance is similar)
+  const dT = P && !O.same && tp(a) !== null && tp(b) !== null ? tp(b) - tp(a) : 0, dP = cardPts(it.best) - cardPts(it.a);
+  if (dT >= 0.15) L.push(`Mit ${E.cardName(it.best)} gewinnt deine Partei diesen Stich ${tp(b) >= 0.995 ? 'sicher' : `zu ${pct(tp(b))}`}${O.sure && O.sure(b) ? ` (${E.cardName(it.best)} kann keine Karte mehr schlagen)` : whoTxt(b)}, mit ${E.cardName(it.a)} nur zu ${pct(tp(a))}${whoTxt(a)}${dP >= 7 ? ` – und ${E.cardName(it.best)} bringt dabei noch ${cardPts(it.best)} Augen mit` : ''}.`);
+  else if (dT <= -0.15) L.push(`Mit ${E.cardName(it.a)} gewinnt deine Partei diesen Stich eher (${pct(tp(a))} statt ${pct(tp(b))}) – der Vorteil von ${E.cardName(it.best)} liegt also später im Spiel.`);
+  else if (P && dP >= 7 && tp(b) >= 0.65)
+    L.push(`${toPartner ? 'Schmieren: ' : ''}${E.cardName(it.best)} bringt ${cardPts(it.best)} Augen in einen Stich, den deine Partei ${O.same ? 'so oder so' : 'mit beiden Karten etwa gleich oft'} zu ${pct(tp(b))} gewinnt (${E.cardName(it.a)} nur ${cardPts(it.a)}).`);
+  else if (P && -dP >= 7 && tp(a) < 0.4)
+    L.push(`${E.cardName(it.a)} gibt ${cardPts(it.a)} Augen in einen Stich, den deine Partei nur zu ${pct(tp(a))} gewinnt – ${E.cardName(it.best)} kostet ${cardPts(it.best)}.`);
   const k = f.cls[a], order = k === 4 ? f.trumps : [...Array(24).keys()].filter(t => f.cls[t] === k).sort((x, y) => x % 6 - y % 6);
   const higher = order.slice(0, Math.max(0, order.indexOf(a))).filter(t => f.unseen[t] > 0);
   const where = t => { if (f.holders[t].length === 1) return ` (sicher bei ${esc(names[f.holders[t][0]])})`;
@@ -256,7 +295,7 @@ function whyHTML(it, v, f, p, seat, names) {
   if (secret && b === CQ && a !== CQ) L.push(`Mit ${E.cardName(it.best)} hättest du gezeigt, dass du Re bist – dein Partner weiß es dann.`);
   else if (secret && a === CQ && b !== CQ) L.push(`Mit ${E.cardName(it.a)} zeigst du allen, dass du Re bist – auch den Gegnern.`);
   const winsNow = v.trick.length < 3 && (!v.trick.length || E.trickWinnerIdx(v, [...v.trick, it.a], v.tricks.length === 9) === v.trick.length);   // could still be overtaken
-  if (higher.length && winsNow && (!P || P.trick(a) < 0.5)) L.push(`Höher als ${E.cardName(it.a)} ist noch draußen: ${higher.slice(0, 3).map(t => E.cardName(t * 2) + where(t)).join(', ')}.`);
+  if (higher.length && winsNow && (!P || tp(a) < 0.5)) L.push(`Höher als ${E.cardName(it.a)} ist noch draußen: ${higher.slice(0, 3).map(t => E.cardName(t * 2) + where(t)).join(', ')}.`);
   return L.length ? `<p class="hint rv-why"><b>Warum?</b> ${L.join(' ')}</p>` : '';
 }
 // rules of thumb (rules.js, measured against the bot in docs/rules-check.md): shown when my move broke a rule, cost
@@ -703,7 +742,7 @@ function showReview() {   // chess.com-style: step through my Vorbehalt, every t
     ${v.facts ? ruleHTML(it, v) : ''}
     ${it.type === 'card' ? signalHTML(it, R.seat, meta.names, R.team) : ''}
     ${it.type === 'ann' && it.pred ? `<p class="hint">${annChanceHTML(it.pred, it.legal)}</p>` : ''}
-    ${it.type === 'card' && it.pred && !it.forced ? `<p class="hint">Stich für deine Partei: ${[...new Set(ratedCards(it.legal).map(i => it.legal[i] >> 1))].sort((x, y) => it.pred[78 + y] - it.pred[78 + x]).map(t => `${E.cardName(t * 2)} ${pct(it.pred[78 + t])}`).join(' · ')}</p>` : ''}
+    ${it.type === 'card' && it.pred && !it.forced && v.facts ? trickLineHTML(it, v, R.seat) : ''}
     ${done ? `<p class="hint">Der Stich: ${done.cards.map((id, j) => `${esc(E.cardName(id))} <small>${nm((done.leader + j) % 4)}</small>`).join(' · ')} → <b>${nm(done.winner)}</b> (${done.points} Augen)</p>` : ''}
     <div class="rv-row rv-hand">${hand}</div>
     ${cardItem && v.facts ? `<details class="rv-facts" id="rv-facts"${R.facts !== false ? ' open' : ''}><summary>Sicher bekannt (vor deiner Karte)</summary>${factsHTML(v.facts, R.seat, meta.names)}${it.pred ? `<div class="fx fx-sub">Wahrscheinlich (aus deiner Sicht):</div>${predHTML(it.pred, v.facts, R.seat, meta.names, v.gameType)}` : ''}</details>` : ''}
