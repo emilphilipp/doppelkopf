@@ -78,6 +78,8 @@
       return split(c.cards, TOP); },
     F1: c => c.ask || c.pos === 1 || c.partner === null || c.seats[0] !== c.partner || !partnerStands(c) ? null
       : gb(c.by(x => !c.trump(x)), c.by(x => x === FOX || x === D10)),
+    D11v: c => c.ask || c.pos !== 4 || c.partner === null || c.seats[0] !== c.partner || !partnerStands(c) ? null
+      : gb(c.by(x => !c.trump(x)), c.by(c.trump)),
     S8: c => c.ask || c.party !== 0 || !c.unclear || c.v.ann[0] > 0 ? null : split(c.cards, [FOX, D10]),
     S9: c => c.ask || !c.unclear || c.hand.some(a => a >> 1 === CQ) ? null : split(c.cards, [DULLE]),
     S11: c => c.ask || c.party !== 1 || !c.unclear || c.pos > 2 ? null : split(c.cards, [CQ]),
@@ -111,10 +113,11 @@
     D13: { src: DOKO, text: 'Ich zwinge meinen Partner möglichst nicht zu einem hohen Trumpf – kein ♦A/♦10 vorspielen, wenn er nicht hinten sitzt.', bot: 88, d: [0.30, 0.55] },
     D15: { src: DOKO, text: 'Solange ich bei meinem Partner hohe Trümpfe weiß oder vermute, ziehe ich nicht von oben!', bot: 83, d: [0.41, 0.91] },
     F1: { src: DOKO, text: 'Auf Standkarte des Partners abwerfen – Spielgewinn geht vor Sonderpunkten (nicht den Fuchs um jeden Preis retten).', bot: 49, d: [0.14, 0.55] },
+    D11v: { src: DOKO, text: 'Auf Standkarte des Partners abwerfen.', bot: 94, d: [0.88, 1.14], note: 'gilt an Position 4 – davor kann ein Gegner noch stechen, dort ist Stechen oft besser' },
     S8: { src: STONI, text: 'Als Kontra kein ♦A/♦10, solange die Parteien unklar sind – das gilt als Re-Zeichen.', bot: 74, d: [0.25, 0.54] },
     S9: { src: STONI, text: 'Eine Dulle zeigt die ♣D – spiel sie (bei unklaren Parteien) nur, wenn du die Alte hast.', bot: 91, d: [0.99, 1.18] },
     S11: { src: STONI, text: 'Als Re die Alte nicht früh zeigen: nicht ausspielen, nicht an Position 2.', bot: 93, d: [0.39, 1.28] },
-    S13: { src: STONI, text: 'Nimm deinem Partner keinen Stich ab.', bot: 82, d: [0.73, null], note: 'gilt vor allem an Position 4; an Position 2 ist Übernehmen oft besser' },
+    S13: { src: STONI, text: 'Nimm deinem Partner keinen Stich ab.', bot: 82, d: [0.73, null], note: 'gilt an Position 4; an Position 2–3 bei Fehl ist Übernehmen eher besser' },
     S16: { src: STONI, text: 'An Position 2 bei Trumpf klein bleiben – keine Dulle oder Dame vor den Partner.', bot: 66, d: [0.18, 0.17] },
     S20: { src: STONI, text: 'Lief die erste Runde einer Fehlfarbe normal, sticht man die zweite nicht mit Dulle, Alter oder Blauer.', bot: 69, d: [0.26, 0.45] },
     D16b: { src: DOKO, text: 'Erst ab voraussichtlich 75 eigenen Augen (Re) bzw. 85 (Kontra) hast du eine Ansage.', bot: 92, d: [0.84, null] },
@@ -122,7 +125,7 @@
     D18b: { src: DOKO, text: 'Für „keine 90“ solltest du als Re eigene 75–80, als Kontra 65–70 Augen zusätzlich zur Ansage deines Partners mitbringen.', bot: 98, d: [3.29, null] },
     S18: { src: STONI, text: 'Ohne Ausspiel vor dem ersten Stich nur mit beiden Dullen ansagen.', bot: 98, d: [0.44, null] },
   };
-  const MIN_POS = { S13: 3 };   // refinement from the test: S13 only after both opponents (position 3–4)
+  const MIN_POS = { S13: 4 };   // refinement (rl/rules_trees.py + search check): S13 only at position 4
 
   function check(v, legal) {
     if (!v.facts || v.gameType !== 'normal' || v.phase !== 'play' || v.rules.withNines) return [];
