@@ -64,7 +64,7 @@ let peer = null, roomCode = '', remote = [null, null, null, null];
 // ---- bots (web worker, main-thread fallback) ------------------------------------------------------
 let worker = null, botWaiting = null, botReq = 0, botTimer = 0;
 try {
-  worker = new Worker('worker.js?v=39');
+  worker = new Worker('worker.js?v=40');
   worker.onmessage = e => ('coach' in e.data || 'q' in e.data || 'review' in e.data || 'preds' in e.data ? ('coach' in e.data && gotCoach(e.data), 'q' in e.data && gotQ(e.data), 'review' in e.data && gotReview(e.data), 'preds' in e.data && gotSignals(e.data)) : e.data.err ? workerBroken(e.data.err) : botWaiting && botWaiting(e.data));
   worker.onerror = e => { if (e.preventDefault) e.preventDefault(); workerBroken(e.message || 'worker error'); };
 } catch (e) { worker = null; }
@@ -286,6 +286,12 @@ function whyHTML(it, v, f, p, seat, names) {
     L.push(`${toPartner ? 'Schmieren: ' : ''}${E.cardName(it.best)} bringt ${cardPts(it.best)} Augen in einen Stich, den deine Partei ${O.same ? 'so oder so' : 'mit beiden Karten etwa gleich oft'} zu ${pct(tp(b))} gewinnt (${E.cardName(it.a)} nur ${cardPts(it.a)}).`);
   else if (P && -dP >= 7 && tp(a) < 0.4)
     L.push(`${E.cardName(it.a)} gibt ${cardPts(it.a)} Augen in einen Stich, den deine Partei nur zu ${pct(tp(a))} gewinnt – ${E.cardName(it.best)} kostet ${cardPts(it.best)}.`);
+  else if (!O.same && tp(a) !== null && tp(b) !== null) {   // same chance, few Augen apart: the difference lies in the later play
+    const both = tp(a) >= 0.995 && tp(b) >= 0.995, more = dP ? ` – ${E.cardName(dP > 0 ? it.best : it.a)} bringt ${Math.abs(dP)} Auge${Math.abs(dP) === 1 ? '' : 'n'} mehr` : '';
+    if (both && v.trick.length) L.shift();   // who holds the trick now doesn't matter: both cards take it
+    L.push(`${both ? 'Beide Karten gewinnen den Stich sicher' : `Mit beiden Karten gewinnt deine Partei den Stich etwa gleich oft (${pct(tp(b))} / ${pct(tp(a))})`}${more}. `
+      + `Der Unterschied liegt im weiteren Spiel: der Coach behält lieber ${E.cardName(it.a)} als ${E.cardName(it.best)} – eine Einschätzung aus vielen Spielen, keine feste Regel.`);
+  }
   const k = f.cls[a], order = k === 4 ? f.trumps : [...Array(24).keys()].filter(t => f.cls[t] === k).sort((x, y) => x % 6 - y % 6);
   const higher = order.slice(0, Math.max(0, order.indexOf(a))).filter(t => f.unseen[t] > 0);
   const where = t => { if (f.holders[t].length === 1) return ` (sicher bei ${esc(names[f.holders[t][0]])})`;
