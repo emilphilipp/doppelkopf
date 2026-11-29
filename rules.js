@@ -45,6 +45,12 @@
     for (let x = 0; x < 24; x++) if (c.cls[x] === lc && c.power(x, lc) > c.power(l0, lc) && c.f.unseen[x] > 0) return false;
     return true;
   };
+  const wins = (c, a) => c.winner(c.trick.concat([a])) === c.trick.length;
+  const sure = (c, a) => {   // wins now, and no unseen card that a player still to play can hold beats it
+    if (!wins(c, a)) return false; const after = c.seats.slice(c.pos);
+    for (let x = 0; x < 24; x++) if (c.f.unseen[x] > 0 && c.f.holders[x].some(q => after.includes(q)) && c.winner(c.trick.concat([a, 2 * x])) !== c.trick.length) return false;
+    return true;
+  };
   const annRule = (c, level, last) => {   // own turn at the last chance for this level (hand = 10 − level), or earlier chances
     const a = c.anns.filter(x => x === ACT_ANN + level); if (!a.length) return null;
     if (level === 2 && !c.v.annBy.some(x => x.party === c.party && x.seat !== c.p)) return null;
@@ -97,6 +103,9 @@
       return split(c.cards, TOP); },
     N4: c => c.ask || c.pos === 1 || c.partner === null || c.seats[c.winner(c.trick)] !== c.partner ? null : split(c.cards, [DULLE]),
     N5: c => c.ask || c.pos !== 1 ? null : gb(c.by(x => !c.trump(x)), c.cards.filter(a => LOW.includes(a >> 1))),
+    U1v: c => { if (c.ask || c.pos === 1 || (c.partner !== null && c.seats[c.winner(c.trick)] === c.partner)) return null;
+      if (c.trick.reduce((n, x) => n + PTS[(x >> 1) % 6], 0) < 8) return null;
+      return gb(c.cards.filter(a => sure(c, a)), c.cards.filter(a => !wins(c, a))); },
     D16b: c => { const r = annRule(c, 1, true); if (!r || c.estimate() >= (c.party === 1 ? 75 : 85)) return null; return gb(r.passes, r.a); },
     D17: c => { const r = annRule(c, 1, false); return r ? gb(r.passes, r.a) : null; },
     D18b: c => { const r = annRule(c, 2, true); if (!r || c.estimate() >= (c.party === 1 ? 78 : 68)) return null; return gb(r.passes, r.a); },
@@ -125,6 +134,7 @@
     S20: { src: STONI, text: 'Lief die erste Runde einer Fehlfarbe normal, sticht man die zweite nicht mit Dulle, Alter oder Blauer.', bot: 69, d: [0.26, 0.45] },
     N4: { src: BOT, text: 'Keine Dulle auf einen Stich, den dein Partner schon hält.', bot: 84, d: [0.64, 0.77] },
     N5: { src: BOT, text: 'Beim Ausspielen lieber Fehl als einen kleinen Trumpf (Bube, Karo).', bot: 68, d: [0.23, 0.57], note: 'gilt vor allem in den ersten beiden Stichen' },
+    U1v: { src: 'unter Spielern verbreitet, von uns gemessen und eingegrenzt', text: 'Hast du eine Karte, die keiner mehr schlagen kann, und hält der Gegner (oder ein noch Unbekannter) einen Stich mit mindestens 8 Augen: nimm ihn damit.', bot: 82, d: [0.97, 0.82], note: 'nicht, wenn dein Partner den Stich schon hat' },
     D16b: { src: DOKO, text: 'Erst ab voraussichtlich 75 eigenen Augen (Re) bzw. 85 (Kontra) hast du eine Ansage.', bot: 92, d: [0.84, null] },
     D17: { src: DOKO, text: 'Eine Ansage erfolgt zum letztmöglichen Zeitpunkt.', bot: 98, d: [0.69, null] },
     D18b: { src: DOKO, text: 'Für „keine 90“ solltest du als Re eigene 75–80, als Kontra 65–70 Augen zusätzlich zur Ansage deines Partners mitbringen.', bot: 98, d: [3.29, null] },
