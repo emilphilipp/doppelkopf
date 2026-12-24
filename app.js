@@ -6,11 +6,11 @@ const $ = id => document.getElementById(id);
 const E = Doko;
 
 const BOT_TYPES = {
-  dmc: { label: 'Bot: KI (selbst trainiert)', bot: 'dmc' },
+  dmc: { label: 'Bot: KI (Stark, trainiert)', bot: 'dmc' },
   heuristic: { label: 'Bot: Einfach (Regeln)', bot: 'heuristic' },
-  'uct-fast': { label: 'Bot: UCT schnell (5×300)', bot: 'uct', opts: { dets: 5, iters: 300 } },
-  uct: { label: 'Bot: UCT Sievers (10×1000)', bot: 'uct', opts: { dets: 10, iters: 1000 } },
-  'uct-strong': { label: 'Bot: UCT stark (30×3000)', bot: 'uct', opts: { dets: 30, iters: 3000 } },
+  'uct-fast': { label: 'Bot: Mittel (UCT schnell)', bot: 'uct', opts: { dets: 5, iters: 300 } },
+  uct: { label: 'Bot: Stark (UCT Sievers)', bot: 'uct', opts: { dets: 10, iters: 1000 } },
+  'uct-strong': { label: 'Bot: Sehr stark (UCT)', bot: 'uct', opts: { dets: 30, iters: 3000 } },
   random: { label: 'Bot: Zufall', bot: 'random' },
 };
 const SEAT_TYPES = Object.assign({ human: 'Mensch (dieses Gerät)', remote: 'Online-Mitspieler' },
@@ -26,10 +26,13 @@ let cfg = store.get('cfg', null) || { names: ['Du', 'Anna', 'Ben', 'Clara'], sea
 if (!cfg.ruleset) { cfg.ruleset = 'house'; cfg.listGames = 24; delete cfg.rules; }   // configs from before the house rules
 const rulesOf = c => Object.assign({}, c.ruleset === 'ddv' ? E.DEFAULT_RULES : E.HOUSE_RULES, { listGames: c.listGames || 24 });
 
-// display prefs: design (skin) and bot speed (multiplier on the bots' minimum move time and the trick pause)
+// display prefs: design (skin), bot speed, auto-collect tricks, 2-tap card play, coach/Q
 let speed = Math.max(1, store.get('speed', 1.6));   // 1 = fastest offered
-let coachOn = store.get('coachLive', false);       // live: the coach's cost in points on each of my cards (the review after a game works without it)
-let showQ = store.get('showQ', false);               // show the network's opinion (expected points, or % for a policy network) next to my options
+let autoAck = store.get('autoAck', true);           // auto-collect completed tricks after a short pause (tap table to skip)
+const isTouch = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+let twoTap = store.get('twoTap', isTouch);          // first tap selects card, second tap plays it
+let coachOn = store.get('coachLive', false);        // live: the coach's cost in points on each of my cards (the review after a game works without it)
+let showQ = store.get('showQ', false);              // show the network's opinion (expected points, or % for a policy network) next to my options
 
 // anonymous game log (to train and test the KI on games with people): deal, seats, moves, result — no names, no IP
 const LOG_URL = 'https://doko-log.doko-games.workers.dev/games';   // log-worker/ (Cloudflare); '' = logging off
@@ -42,29 +45,40 @@ function sendLog(rec) {
 }
 function setSkin(k) {
   document.documentElement.dataset.skin = k; store.set('skin', k);
-  document.querySelectorAll('.skins button').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === k));
+  document.querySelectorAll('.skin-pick').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === k));
 }
 setSkin(document.documentElement.dataset.skin || 'klar');
-document.querySelectorAll('.skins button').forEach(b => { b.onclick = () => setSkin(b.dataset.s); });
-document.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && !$('ov').classList.contains('on') && G && G.waitAck) { e.preventDefault(); ackTrick(); } });
-$('speed').value = String(speed);
-$('speed').onchange = () => { speed = +$('speed').value; store.set('speed', speed); };
-$('b-q').setAttribute('aria-pressed', showQ);
-$('b-q').onclick = () => { showQ = !showQ; store.set('showQ', showQ); $('b-q').setAttribute('aria-pressed', showQ); refresh(); };
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && userDialog) { e.preventDefault(); if (review && review.open) { review.open = false; } userClose(); return; }
+  if ((e.key === 'Enter' || e.key === ' ') && !$('ov').classList.contains('on') && G && (G.waitAck || Date.now() < G.pauseUntil)) { e.preventDefault(); ackTrick(); }
+});
+$('ov').onclick = e => { if (e.target === $('ov') && userDialog) { if (review && review.open) review.open = false; userClose(); } };
 $('b-coach').setAttribute('aria-pressed', coachOn);
 $('facts').open = store.get('factsOpen', false); $('facts').ontoggle = () => store.set('factsOpen', $('facts').open);
-$('b-coach').onclick = () => { coachOn = !coachOn; store.set('coachLive', coachOn); $('b-coach').setAttribute('aria-pressed', coachOn); toast(coachOn ? 'Coach an: jede spielbare Karte zeigt, wie viele Punkte sie kostet (★ = beste). Die Analyse am Spielende gibt es immer.' : 'Coach aus – die Analyse am Spielende gibt es trotzdem'); refresh(); };
+$('b-coach').onclick = () => {
+  const v = mode === 'client' ? client.v : G && G.state;
+  if (mode === 'client') return toast('Coach ist im Online-Modus nur für den Gastgeber verfügbar.');
+  if (v && v.rules && v.rules.withNines) return toast('Coach gibt es nur mit den Hausregeln (ohne Neunen).');
+  coachOn = !coachOn; store.set('coachLive', coachOn); $('b-coach').setAttribute('aria-pressed', coachOn);
+  toast(coachOn ? 'Coach an: jede spielbare Karte zeigt, wie viele Punkte sie kostet (★ = beste).' : 'Coach aus – die Analyse am Spielende gibt es trotzdem.');
+  refresh();
+};
+$('practice-exit').onclick = () => { if (G && G.practice) endPractice(); };
 
 let mode = 'local';          // 'local' | 'host' | 'client'
 let G = null;                // match state (local / host)
 let viewSeat = 0, coverFor = -1, userDialog = false;
+let pickedCard = -1;         // for twoTap mode
+let lastTrickSig = '', prevTrickIds = [];   // to animate only newly played trick cards
+let pendingCallouts = [];                   // [{ q, txt }] popped once on the seat without re-triggering on re-render
+let seenAnn = 0, seenSchwein = -1, seenResv = [null, null, null, null], seenGameNo = -1;
 let client = { conn: null, seat: -1, v: null, meta: null };
 let peer = null, roomCode = '', remote = [null, null, null, null];
 
 // ---- bots (web worker, main-thread fallback) ------------------------------------------------------
 let worker = null, botWaiting = null, botReq = 0, botTimer = 0;
 try {
-  worker = new Worker('worker.js?v=40');
+  worker = new Worker('worker.js?v=41');
   worker.onmessage = e => ('coach' in e.data || 'q' in e.data || 'review' in e.data || 'preds' in e.data ? ('coach' in e.data && gotCoach(e.data), 'q' in e.data && gotQ(e.data), 'review' in e.data && gotReview(e.data), 'preds' in e.data && gotSignals(e.data)) : e.data.err ? workerBroken(e.data.err) : botWaiting && botWaiting(e.data));
   worker.onerror = e => { if (e.preventDefault) e.preventDefault(); workerBroken(e.message || 'worker error'); };
 } catch (e) { worker = null; }
@@ -420,7 +434,8 @@ function nextGame() {
   G.state = E.newGame({ dealer: G.dealer, rules: G.rules, duty, forced, listLeft });
   G.rec = { v: 1, site: 'v' + window.DOKO_VERSION, rules: G.cfg.ruleset === 'ddv' ? 'ddv' : 'house', listGames: G.rules.listGames, model: null,
     dealer: G.dealer, hands: G.state.hands.map(h => h.slice()), duty, forced, listLeft, seats: G.cfg.seats.slice(), actions: [] };
-  G.recorded = false; G.pauseUntil = 0; G.waitAck = false; G.armed = [0, 0, 0, 0];
+  G.recorded = false; G.pauseUntil = 0; G.waitAck = false; G.ackBy = new Set(); G.armed = [0, 0, 0, 0];
+  pickedCard = -1; lastTrickSig = ''; prevTrickIds = [];
   update();
 }
 function act(seat, a, q, model) {   // q, model: the KI bot's values for its legal moves (logged)
@@ -438,8 +453,13 @@ function act(seat, a, q, model) {   // q, model: the KI bot's values for its leg
   if (G.cfg.seats[seat] === 'human' && showQ) x.h = 1;   // the person saw the KI-Tipps for this move
   G.rec.actions.push(x);
   E.step(G.state, a);
-  // a finished trick stays on the table: until a human confirms it (games with humans), else for a moment
-  if (G.state.tricks.length > nt) { if (G.cfg.seats.some(t => t === 'human' || t === 'remote')) G.waitAck = true; else G.pauseUntil = Date.now() + 1300 * speed; }
+  pickedCard = -1;
+  // a finished trick stays on the table: auto-collect after a short pause (tap to skip), or wait for manual confirmation
+  if (G.state.tricks.length > nt) {
+    const hasHuman = G.cfg.seats.some(t => t === 'human' || t === 'remote');
+    if (hasHuman && !autoAck) { G.waitAck = true; G.ackBy = new Set(); }
+    else G.pauseUntil = Date.now() + 1350 * speed;
+  }
   update();
 }
 function update() {
@@ -495,12 +515,45 @@ function autoAnn() {   // the person to move: a queued announcement, or pass an 
   return false;
 }
 function arm(seat, a) { G.armed[seat] = G.armed[seat] === a ? 0 : a; update(); }
-function ackTrick() {
+function ackTrick(fromSeat) {
   if (mode === 'client') { if (client.conn) client.conn.send({ t: 'ack' }); return; }
-  if (G && G.waitAck) { G.waitAck = false; update(); }
+  if (!G) return;
+  if (G.waitAck) {
+    // in online mode, wait for all connected online players unless the host clicks Weiter
+    if (mode === 'host' && fromSeat !== undefined && fromSeat !== viewSeat) {
+      G.ackBy.add(fromSeat);
+      const need = [0, 1, 2, 3].filter(q => G.cfg.seats[q] === 'human' || (G.cfg.seats[q] === 'remote' && remote[q] && remote[q].open));
+      if (!need.every(q => G.ackBy.has(q))) { broadcast(); renderLocal(); return; }
+    }
+    G.waitAck = false; G.ackBy = new Set(); update();
+  } else if (Date.now() < G.pauseUntil) {
+    G.pauseUntil = 0; update();
+  }
+}
+function canUndo() {
+  if (!G || mode !== 'local' || G.thinking || G.waitAck || Date.now() < G.pauseUntil) return false;
+  if (humanSeats().length !== 1 || G.state.phase !== 'play' || G.state.turn !== viewSeat) return false;
+  return G.rec.actions.some(x => x.s === viewSeat && x.a < E.ACT_ANN);
+}
+function undoMove() {
+  if (!canUndo()) return;
+  const r = G.rec;
+  let cut = -1;
+  for (let i = r.actions.length - 1; i >= 0; i--) {
+    if (r.actions[i].s === viewSeat && r.actions[i].a < E.ACT_ANN) { cut = i; break; }
+  }
+  if (cut < 0) return;
+  const s = E.newGame({ dealer: r.dealer, rules: G.rules, hands: r.hands, duty: r.duty, forced: r.forced, listLeft: r.listLeft });
+  const kept = r.actions.slice(0, cut);
+  for (const x of kept) E.step(s, x.a);
+  r.actions = kept; r.undone = true;
+  G.state = s; G.armed = [0, 0, 0, 0]; G.pauseUntil = 0; G.waitAck = false; pickedCard = -1;
+  toast('Letzter Zug zurückgenommen');
+  update();
 }
 function metaFor(seat) {
   return { names: G.cfg.names, seats: G.cfg.seats, scores: G.scores, history: G.history, gameNo: G.gameNo,
+    listCount: G.listCount, listGames: G.rules.listGames,
     pause: Date.now() < G.pauseUntil || G.waitAck, ack: G.waitAck, me: seat, host: mode !== 'client', thinking: G.thinking, armed: G.armed[seat] };
 }
 function renderLocal() {
@@ -542,6 +595,31 @@ function avatar(q, meta) {   // bots get an animal face, people their initial
   const t = meta.seats[q];
   return isBot(t) ? BOT_FACES[q] : esc((meta.names[q] || '?').trim().charAt(0).toUpperCase() || '?');
 }
+function triggerCallout(q, txt) {
+  pendingCallouts.push({ q, txt });
+}
+function trackEvents(v, meta) {
+  if (seenGameNo !== meta.gameNo) {
+    seenGameNo = meta.gameNo; seenAnn = 0; seenSchwein = -1; seenResv = [null, null, null, null]; pendingCallouts = [];
+    document.querySelectorAll('.seat .callout').forEach(n => n.remove());
+  }
+  if (v.annBy.length > seenAnn) {
+    for (let i = seenAnn; i < v.annBy.length; i++) {
+      const a = v.annBy[i];
+      triggerCallout(a.seat, a.level === 1 ? (a.party ? 'Re!' : 'Kontra!') : E.ANN_DE[E.ANN[a.level]] + '!');
+    }
+    seenAnn = v.annBy.length;
+  }
+  if (v.schwein >= 0 && v.schwein !== seenSchwein) {
+    seenSchwein = v.schwein; triggerCallout(v.schwein, 'Schweinchen!');
+  }
+  if (v.phase === 'reserve') {
+    for (let q = 0; q < 4; q++) if (v.resv[q] && v.resv[q] !== seenResv[q]) {
+      seenResv[q] = v.resv[q];
+      if (q !== meta.me && v.resv[q] !== 'healthy') triggerCallout(q, 'Vorbehalt!');
+    }
+  }
+}
 function seatHTML(v, q, meta) {
   const tricks = v.tricks.filter(t => t.winner === q).length, n = v.handCounts[q];
   const icon = meta.seats[q] === 'remote' ? ' 🌐' : '';
@@ -559,67 +637,112 @@ function gameLabel(v, meta) {
   if (v.gameType !== 'normal') return `${v.dutyGame ? 'Pflicht-' : ''}${E.RESV_DE[v.gameType]} von ${nm(v.soloist)}`;
   return 'Normalspiel';
 }
+function openSoloPicker(soli, v, qOf, coachOf) {
+  userDialog = true;
+  const btns = soli.map(a => `<button class="solo-btn" data-a="${a}"><span class="solo-nm">${esc(E.actionName(a, v))}</span><span class="solo-tags">${qOf(a)}${coachOf(a)}</span></button>`).join('');
+  openDialog(`<h2>Solo wählen</h2><p class="hint">Wähle das Solo, das du spielen möchtest:</p><div class="solo-grid">${btns}</div>
+    <div class="row" style="justify-content:flex-end;margin-top:8px"><button class="btn" id="solo-cancel">Abbrechen</button></div>`);
+  $('dlg').querySelectorAll('.solo-btn').forEach(b => {
+    b.onclick = () => { const a = +b.dataset.a; userDialog = false; closeDialog(); humanAct(a); };
+  });
+  $('solo-cancel').onclick = userClose;
+}
 function render(v, meta) {
   const me = meta.me, rel = q => (q - me + 4) % 4;
+  trackEvents(v, meta);
+  // practice mode banner
+  const pbar = $('practice-bar');
+  const inPractice = !!(G && G.practice && mode !== 'client');
+  pbar.hidden = !inPractice;
+  if (inPractice) $('practice-txt').textContent = `Übungsspiel ab Stich ${G.practice.it.v.tricks.length + 1} – zählt nicht`;
+  // coach header availability
+  const coachOk = mode !== 'client' && !(v.rules && v.rules.withNines);
+  $('b-coach').style.opacity = coachOk ? '' : '.5';
+  $('b-coach').setAttribute('aria-pressed', coachOk && coachOn);
+
   const posEl = { 1: $('s-left'), 2: $('s-top'), 3: $('s-right') };
   for (let q = 0; q < 4; q++) if (q !== me) {
     const el = posEl[rel(q)];
-    el.innerHTML = seatHTML(v, q, meta);
+    let inner = el.querySelector('.seat-in');
+    if (!inner) { inner = document.createElement('div'); inner.className = 'seat-in'; inner.style.display = 'contents'; el.appendChild(inner); }
+    inner.innerHTML = seatHTML(v, q, meta);
     el.classList.toggle('turn', v.phase !== 'done' && v.turn === q && !meta.pause);
   }
+  while (pendingCallouts.length) {
+    const { q, txt } = pendingCallouts.shift();
+    if (q === me) continue;
+    const el = posEl[rel(q)];
+    if (!el) continue;
+    el.querySelectorAll('.callout').forEach(n => n.remove());
+    const c = document.createElement('div');
+    c.className = 'callout'; c.textContent = txt;
+    c.onanimationend = () => c.remove();
+    el.appendChild(c);
+  }
+  const myTricks = v.tricks.filter(t => t.winner === me).length;
   $('me-av').innerHTML = avatar(me, meta); $('me-av').classList.toggle('turn', v.phase !== 'done' && v.turn === me && !meta.pause);
   $('me-name').textContent = meta.names[me] + (meta.scores[me] ? ` (${meta.scores[me] > 0 ? '+' : ''}${meta.scores[me]})` : '');
+  $('me-tricks').textContent = `${myTricks} Stich${myTricks === 1 ? '' : 'e'}`;
   $('me-badges').innerHTML = partyBadges(v, me, meta) + (v.dealer === me ? ' <span class="badge dealer">Geber</span>' : '');
-  $('gameinfo').innerHTML = `Spiel ${meta.gameNo} · ${gameLabel(v, meta)}`;
+  const listTxt = v.rules && v.rules.dutySolo && meta.listGames ? ` · Liste ${Math.min(meta.listCount + 1, meta.listGames)}/${meta.listGames}` : '';
+  $('gameinfo').innerHTML = `Spiel ${meta.gameNo}${listTxt} · ${gameLabel(v, meta)}`;
 
   // trick in the middle (after a completed trick: show it for a moment with the winner highlighted)
   const showLast = meta.pause && v.tricks.length && !v.trick.length;
   const tr = showLast ? v.tricks[v.tricks.length - 1] : { leader: v.leader, cards: v.trick, winner: -1 };
-  const off = [[-50, -8], [-118, -50], [-50, -92], [18, -50]];
+  const sig = `${meta.gameNo}:${v.tricks.length}:${showLast ? 1 : 0}`;
+  if (sig !== lastTrickSig) { lastTrickSig = sig; prevTrickIds = []; }
+  const off = [[-50, 6], [-160, -50], [-50, -106], [60, -50]];
+  const fromOff = [[0, 45], [-45, 0], [0, -45], [45, 0]];
   $('trick').innerHTML = tr.cards.map((id, i) => {
-    const q = (tr.leader + i) % 4, [x, y] = off[rel(q)];
-    return `<div class="trickcard${q === tr.winner ? ' win' : ''}" style="--tx:${x}%;--ty:${y}%;--rot:${(rel(q) - 1.5) * 3 + (id * 37 % 11 - 5)}deg">${cardHTML(id, v.gameType)}</div>`;
+    const q = (tr.leader + i) % 4, r = rel(q), [x, y] = off[r], [fx, fy] = fromOff[r];
+    const fresh = !prevTrickIds.includes(id);
+    return `<div class="trickcard${q === tr.winner ? ' win' : ''}${i === 0 && tr.cards.length > 0 ? ' lead' : ''}${fresh ? ' fresh' : ''}" style="--tx:${x}%;--ty:${y}%;--fx:${fx}%;--fy:${fy}%;--rot:${(r - 1.5) * 3 + (id * 37 % 11 - 5)}deg">${cardHTML(id, v.gameType)}</div>`;
   }).join('');
+  prevTrickIds = tr.cards.slice();
   $('lasttrick').hidden = !v.tricks.length || v.phase === 'done';
 
   // status + actions
   const myTurn = v.phase !== 'done' && v.turn === me && !meta.pause && coverFor < 0 && meta.seats[me] !== 'remote' && !isBot(meta.seats[me]) || (mode === 'client' && v.phase !== 'done' && v.turn === me && !meta.pause);
   const legal = myTurn ? E.legalActions(v) : [];
+  if (!myTurn) pickedCard = -1;
   const qv = showQ && legal.length > 1 ? wantQ(v, legal) : null, qBest = qv ? Math.max(...qv) : 0;
   // coach: my cards and announcements on my turn, my Vorbehalt, or an announcement I could make out of turn
-  const annNow = !myTurn && coachOn && mode !== 'client' && meta.seats[me] === 'human' && coverFor < 0 ? annOption(v, me) : undefined;
+  const annNow = !myTurn && coachOn && coachOk && meta.seats[me] === 'human' && coverFor < 0 ? annOption(v, me) : undefined;
   const vAsk = annNow ? Object.assign({}, v, { turn: me, annAsk: [me] }) : null, legalAsk = vAsk ? E.legalActions(vAsk) : null;
   const coachable = myTurn && legal.length > 1 && (v.phase === 'reserve' || v.phase === 'play' || v.phase === 'povAsk' || isPovCards(v.phase) && !povForced(v, legal));
-  const cd = coachOn && mode !== 'client' ? coachable ? wantCoach(v, legal) : vAsk ? wantCoach(vAsk, legalAsk) : null : null;
+  const cd = coachOn && coachOk ? coachable ? wantCoach(v, legal) : vAsk ? wantCoach(vAsk, legalAsk) : null : null;
   const cc = cd && myTurn && (v.phase === 'play' || isPovCards(v.phase)) && ratedCards(legal).length > 1 ? cardCosts(legal, cd.vals).costs : null;
   const cp = cd && myTurn && v.phase === 'povAsk' ? optCosts(legal, cd.vals) : null;
   const ca = cd && v.phase === 'play' ? myTurn ? legal.some(isAnn) && annCosts(legal, cd.vals).costs : annCosts(legalAsk, cd.vals).costs : null;
   const cr = cd && myTurn && v.phase === 'reserve' ? resvCosts(legal, cd) : null;
   const coachOf = a => cp ? costBadge(cp.costs[a]) : ca && ca[a] !== undefined ? annBadge(ca, a) : cr ? costBadge(cr.costs[a].c) + gameTag(cr.costs[a].g, cr.costs[a].r) : '';
-  const coachTxt = a => cr ? ` · ${cr.costs[a].c < 0.05 ? '★' : '−' + cr.costs[a].c.toFixed(1)}${cr.costs[a].g === null ? '' : ` (Spiel ${fmtG(cr.costs[a].g)}, Rest ${fmtG(cr.costs[a].r)})`}` : '';
   const qOf = a => { const i = legal.indexOf(a); return qv && i >= 0 ? qBadge(qv[i], qv[i] === qBest) : ''; };
-  const qTxt = a => { const i = legal.indexOf(a); return qv && i >= 0 ? ` (${qFmt(qv[i])})` : ''; };
   const qCard = {}; if (qv) legal.forEach((a, i) => { if (a < 100) qCard[a >> 1] = qBadge(qv[i], qv[i] === qBest); });
   let status = '';
   if (v.phase === 'done') status = 'Spiel vorbei';
-  else if (meta.pause) status = `${esc(meta.names[v.tricks[v.tricks.length - 1].winner])} bekommt den Stich`;
+  else if (meta.pause) status = `${esc(meta.names[v.tricks[v.tricks.length - 1].winner])} bekommt den Stich` + (meta.ack ? '' : ' <small>(Tippen zum Überspringen)</small>');
   else if (myTurn) status = v.phase === 'reserve' ? (v.forced === me ? '<b>Vorführung:</b> <small>du musst jetzt dein Pflichtsolo spielen</small>' : '<b>Vorbehalt?</b> <small>Gesund = normales Spiel</small>')
     : v.phase === 'povGive' ? `<b>Armut:</b> <small>gib ${3 - v.povGiven.length} Karte(n) ab – alle Trümpfe zuerst</small>`
     : v.phase === 'povAsk' ? `<b>${esc(meta.names[v.poor])} hat Armut</b> <small>(${v.povTrumps[0]} Trumpf) – mitnehmen?</small>`
     : v.phase === 'povReturn' ? `<b>Armut:</b> <small>gib ${3 - v.povBack.length} Karte(n) zurück</small>`
+    : pickedCard >= 0 ? `<b>${E.cardName(pickedCard)} gewählt</b> <small>– nochmal tippen zum Ausspielen</small>`
     : `<b>Du bist dran</b>${v.trick.length ? '' : ' <small>– spiel aus</small>'}`;
   else status = `${esc(meta.names[v.turn])} ${isBot(meta.seats[v.turn]) ? 'überlegt…' : 'ist dran'}`;
   if (qv) { const b = qv.indexOf(qBest); status += ` <small class="qhint">KI würde: ${E.actionName(legal[b], v)} ${qBadge(qBest, true)}</small>`; }
   if (cr || cp) status += ` <small class="qhint">Coach: ${E.actionName((cr || cp).best, v)} <span class="cq best">★</span></small>`;
   let acts = '';
+  const soli = myTurn && v.phase === 'reserve' ? legal.filter(a => E.isSoloResv(E.RESV[a - E.ACT_RES])) : [];
   if (myTurn && v.phase === 'reserve') {
     for (const a of legal.filter(a => !E.isSoloResv(E.RESV[a - E.ACT_RES]))) acts += `<button class="btn" data-a="${a}">${E.actionName(a, v)}${qOf(a)}${coachOf(a)}</button>`;
-    const soli = legal.filter(a => E.isSoloResv(E.RESV[a - E.ACT_RES]));
-    if (soli.length) acts += `<select id="solo-sel"><option value="">Solo…</option>${soli.map(a => `<option value="${a}">${E.actionName(a, v)}${qTxt(a)}${coachTxt(a)}</option>`).join('')}</select>`;
+    if (soli.length) acts += `<button class="btn" id="b-solo">Solo wählen…</button>`;
     if (cr && cr.costs[legal[0]].g !== null) acts += `<small class="hint cg-hint">Coach: Punkte für die ganze Liste = dieses Spiel („Spiel“) + Rest der Liste („Rest“: ein Solo jetzt erfüllt das Pflichtsolo, ein offenes ist später etwas wert)</small>`;
   } else if (myTurn && v.phase === 'povAsk') for (const a of legal) acts += `<button class="btn" data-a="${a}">${E.actionName(a, v)}${qOf(a)}${coachOf(a)}</button>`;
-  else if (myTurn && v.phase === 'play') { for (const a of legal.filter(a => a >= E.ACT_ANN)) acts += `<button class="btn" data-a="${a}">${E.actionName(a, v)}${qOf(a)}${coachOf(a)}</button>`;
-    if (cd && cd.pred && legal.some(isAnn)) acts += annChanceHTML(cd.pred, legal); }
+  else if (myTurn && v.phase === 'play') {
+    for (const a of legal.filter(a => a >= E.ACT_ANN)) acts += `<button class="btn" data-a="${a}">${E.actionName(a, v)}${qOf(a)}${coachOf(a)}</button>`;
+    if (canUndo()) acts += `<button class="btn small" id="b-undo" title="Letzten Zug rückgängig machen">↩ Zurück</button>`;
+    if (cd && cd.pred && legal.some(isAnn)) acts += annChanceHTML(cd.pred, legal);
+  }
   else if (v.phase === 'play' && coverFor < 0 && (mode === 'client' || meta.seats[me] === 'human')) {   // not my turn: queue it
     const a = annOption(v, me), on = a && meta.armed === a;
     if (a) acts += `<button class="btn${on ? ' armed' : ''}" data-a="${a}" title="${on ? 'angemeldet – nochmal tippen zum Zurücknehmen' : 'wird vor der nächsten Karte angesagt'}">${E.actionName(a, Object.assign({}, v, { turn: me }))}${on ? ' ✓' : ''}${coachOf(a)}</button>`;
@@ -628,26 +751,52 @@ function render(v, meta) {
   }
   $('status').innerHTML = status;
   const canAck = meta.ack && (mode === 'client' || meta.seats[me] === 'human');
+  const canSkip = meta.pause && !meta.ack && mode !== 'client';
   if (canAck) acts = '<button class="btn primary" id="ack">Weiter</button>';
   $('actions').innerHTML = acts;
-  $('mid').onclick = canAck ? ackTrick : null; $('mid').classList.toggle('ackable', canAck);
-  $('actions').querySelectorAll('button').forEach(b => { b.onclick = () => humanAct(+b.dataset.a); });
-  if (canAck) $('ack').onclick = ackTrick;
-  const sel = $('solo-sel'); if (sel) sel.onchange = () => { if (sel.value && confirm(`${sel.options[sel.selectedIndex].text} spielen?`)) humanAct(+sel.value); else sel.value = ''; };
+  $('mid').onclick = canAck || canSkip ? () => ackTrick(me) : null;
+  $('mid').classList.toggle('ackable', canAck || canSkip);
+  $('actions').querySelectorAll('button[data-a]').forEach(b => { b.onclick = () => humanAct(+b.dataset.a); });
+  if (canAck && $('ack')) $('ack').onclick = () => ackTrick(me);
+  if ($('b-solo')) $('b-solo').onclick = () => openSoloPicker(soli, v, qOf, coachOf);
+  if ($('b-undo')) $('b-undo').onclick = undoMove;
 
-  // my hand
-  const hand = E.sortHand(v.hands[me] || [], v.phase === 'play' || v.phase === 'done' ? v.gameType : 'normal');
+  // my hand (with subtle gaps between trumps and Fehlfarben suits)
+  const handGt = v.phase === 'play' || v.phase === 'done' ? v.gameType : 'normal';
+  const hand = E.sortHand(v.hands[me] || [], handGt);
+  const tbl = E.TABLES[handGt || 'normal'];
   const cardPhase = v.phase === 'play' || v.phase === 'povGive' || v.phase === 'povReturn';
   const legalTypes = new Set(cardPhase ? legal.filter(a => a < 100).map(a => a >> 1) : []);
+  if (pickedCard >= 0 && (!hand.includes(pickedCard) || !legalTypes.has(pickedCard >> 1))) pickedCard = -1;
+  let gaps = 0;
+  const gapAt = hand.map((id, i) => {
+    if (i === 0) return false;
+    const g = tbl.cls[id >> 1] !== tbl.cls[hand[i - 1] >> 1];
+    if (g) gaps++;
+    return g;
+  });
   const H = $('hand');
   H.className = (myTurn && cardPhase ? 'myturn' : '') + (coverFor >= 0 ? ' covered' : '');
   const w = Math.min(document.documentElement.clientWidth - 24, 760), cw = window.innerWidth <= 520 ? 50 : 62;
   const pad = parseFloat(getComputedStyle(H).paddingLeft) * 2 || 8;   // fanned designs keep room at the sides
-  H.style.setProperty('--ov', Math.min(-4, Math.floor((w - 4 - pad - cw) / Math.max(1, hand.length - 1) - cw)) + 'px');
-  H.innerHTML = hand.map(id => cardHTML(id, v.phase === 'reserve' ? 'normal' : v.gameType, legalTypes.has(id >> 1) ? 'legal' : '', (legalTypes.has(id >> 1) && qCard[id >> 1] || '') + (cc && cc[id >> 1] !== undefined ? costBadge(cc[id >> 1]) : ''))).join('');
+  H.style.setProperty('--ov', Math.min(-4, Math.floor((w - 4 - pad - cw - gaps * 10) / Math.max(1, hand.length - 1) - cw)) + 'px');
+  H.innerHTML = hand.map((id, i) => {
+    const isLegal = legalTypes.has(id >> 1);
+    const cls = (isLegal ? 'legal' : '') + (gapAt[i] ? ' gap' : '') + (id === pickedCard ? ' picked' : '');
+    return cardHTML(id, handGt, cls, (isLegal && qCard[id >> 1] || '') + (cc && cc[id >> 1] !== undefined ? costBadge(cc[id >> 1]) : ''));
+  }).join('');
   H.style.setProperty('--n', hand.length); [...H.children].forEach((c, i) => c.style.setProperty('--i', i));
-  H.querySelectorAll('.card.legal').forEach(c => { c.tabIndex = 0; c.onclick = () => humanAct(+c.dataset.id); });
-  const fx = $('facts'), showFx = coachOn && v.phase === 'play' && !!v.facts && coverFor < 0;   // live with the coach on; closed by default (counting is part of the game)
+  const playOrPick = id => {
+    if (twoTap && cardPhase && pickedCard !== id) { pickedCard = id; refresh(); return; }
+    pickedCard = -1; humanAct(id);
+  };
+  H.querySelectorAll('.card.legal').forEach(c => {
+    c.tabIndex = 0;
+    c.setAttribute('role', 'button');
+    c.onclick = () => playOrPick(+c.dataset.id);
+    c.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); playOrPick(+c.dataset.id); } };
+  });
+  const fx = $('facts'), showFx = coachOn && coachOk && v.phase === 'play' && !!v.facts && coverFor < 0;   // live with the coach on; closed by default (counting is part of the game)
   fx.hidden = !showFx; if (showFx) $('facts-body').innerHTML = factsHTML(v.facts, me, meta.names) + (cd && cd.pred && myTurn ? `<div class="fx fx-sub">Wahrscheinlich (aus deiner Sicht):</div>${predHTML(cd.pred, v.facts, me, meta.names, v.gameType)}` : '');
 
   // overlays driven by the game (not over a dialog the user opened)
@@ -661,6 +810,14 @@ function showCover(meta) {
   openDialog(`<h2>Gerät weitergeben</h2><p><b>${esc(meta.names[coverFor])}</b> ist dran. Die anderen bitte wegschauen.</p>
     <button class="btn primary" id="uncover">Ich bin ${esc(meta.names[coverFor])}</button>`);
   $('uncover').onclick = () => { if (coverFor < 0) return; viewSeat = coverFor; coverFor = -1; closeDialog(); renderLocal(); };
+}
+function openReview() {
+  if (!review || !review.ready || !review.items.length) return;
+  // jump straight to the first noticeable mistake if one exists
+  const firstErr = review.items.findIndex(it => !it.forced && it.cost >= 0.25);
+  review.at = firstErr >= 0 ? firstErr : 0;
+  review.open = true; userDialog = true;
+  showReview();
 }
 function showResult(v, meta) {  // stays open until the next game starts
   const r = v.result, nm = q => esc(meta.names[q]);
@@ -676,14 +833,17 @@ function showResult(v, meta) {  // stays open until the next game starts
   const lines = r.lines.map(([l, p]) => `<tr><td>${esc(l)}</td><td class="${p > 0 ? 'pos' : 'neg'}">${p > 0 ? 'Re' : 'Kontra'} +${Math.abs(p)}</td></tr>`).join('');
   const seats = [0, 1, 2, 3].map(q => `<tr><td>${nm(q)} <span class="badge ${v.team[q] ? 're' : 'ko'}">${v.team[q] ? 'Re' : 'Kontra'}</span></td><td class="${r.perSeat[q] >= 0 ? 'pos' : 'neg'}">${r.perSeat[q] > 0 ? '+' : ''}${r.perSeat[q]}</td></tr>`).join('');
   const P = G && G.practice;
+  const revBtn = review && review.items.length
+    ? (review.ready ? '<button class="btn" id="r-rev">Analyse</button>' : '<button class="btn" id="r-rev" disabled>Analyse lädt…</button>')
+    : '';
   openDialog(`<h2>${P ? 'Übungsspiel: ' : ''}${wtxt}</h2><p class="hint">${gameLabel(v, meta)} · Augen: Re ${r.re} – Kontra ${r.ko}${P ? ' · zählt nicht' : ''}</p>
     <table class="res">${lines}</table><h3>Punkte</h3><table class="res">${seats}</table>${coachHTML()}
-    <div class="row" style="justify-content:flex-end;margin-top:12px">${review && review.ready && review.items.length ? '<button class="btn" id="r-rev">Analyse</button>' : ''}<button class="btn" id="r-look">Stiche ansehen</button>
+    <div class="row" style="justify-content:flex-end;margin-top:12px">${revBtn}<button class="btn" id="r-look">Stiche ansehen</button>
     ${P ? '<button class="btn" id="r-again">Nochmal ab dort</button><button class="btn primary" id="r-back">Zurück zur Runde</button>'
       : meta.host ? '<button class="btn primary" id="r-next">Nächstes Spiel</button>' : '<span class="hint">Warte auf den Gastgeber…</span>'}</div>`);
   if (P) { $('r-again').onclick = () => startPractice(P.it, P.seat, P.r); $('r-back').onclick = endPractice; }
   $('r-look').onclick = () => showTricks(v, meta);
-  if ($('r-rev')) $('r-rev').onclick = () => { review.open = true; userDialog = true; showReview(); };
+  if ($('r-rev') && review && review.ready) $('r-rev').onclick = openReview;
   if (meta.host && $('r-next')) $('r-next').onclick = () => { closeDialog(); nextGame(); };
 }
 // "Ab hier nachspielen": the reviewed game from just before one of my cards, against the same bots — a practice game
@@ -693,7 +853,7 @@ function startPractice(it, seat, r) {
   const base = G.practice ? G.saved : G;
   G = { cfg: base.cfg, rules: base.rules, scores: base.scores.slice(), history: [], gameNo: base.gameNo, dealer: base.dealer, duty: base.duty.slice(),
     listCount: base.listCount, state: E.clone(it.st), rec: Object.assign({}, r, { actions: r.actions.slice(0, it.k) }), recorded: false, pauseUntil: 0,
-    waitAck: false, thinking: false, sameDealer: false, armed: [0, 0, 0, 0], practice: { it, seat, r }, saved: base };
+    waitAck: false, ackBy: new Set(), thinking: false, sameDealer: false, armed: [0, 0, 0, 0], practice: { it, seat, r }, saved: base };
   review = null; viewSeat = seat; userDialog = false; closeDialog(); toast(`Übungsspiel ab Stich ${it.v.tricks.length + 1} – zählt nicht`); update();
 }
 function endPractice() { G = G.saved; review = null; userDialog = false; closeDialog(); refresh(); }
@@ -711,6 +871,8 @@ function showReview() {   // chess.com-style: step through my Vorbehalt, every t
   const pov = it.type === 'pov' || it.type === 'povask', cardItem = it.type === 'card' || it.type === 'pov';
   const strip = R.items.map((x, k) => { const [, cls, sign, word] = lvl(x);
     return `<button class="rv-chip cq ${cls}${k === R.at ? ' on' : ''}" data-k="${k}" title="${what(x)}: ${word}">${chipTxt(x)}<b>${sign}</b></button>`; }).join('');
+  const errIdx = R.items.map((x, k) => !x.forced && x.cost >= 0.25 ? k : -1).filter(k => k >= 0);
+  const nextErr = errIdx.find(k => k > R.at) ?? errIdx[0];
   const [, cls, sign, word] = lvl(it);
   const table = it.type === 'resv' || pov ? '' : v.trick.length ? v.trick.map((id, j) => `<div class="rv-c">${cardHTML(id, gt)}<span>${nm((v.leader + j) % 4)}</span></div>`).join('') : '<span class="hint">Du spielst aus.</span>';
   const hand = E.sortHand(v.hands[R.seat], gt).map(id => { const c = cardItem ? it.costs[id >> 1] : undefined;
@@ -731,7 +893,7 @@ function showReview() {   // chess.com-style: step through my Vorbehalt, every t
     : it.type === 'povask' ? `${nm(v.poor)} gibt ${v.povTrumps[0]} Trumpf ab`
     : it.type === 'pov' ? (v.phase === 'povGive' ? (v.povGiven.length ? `schon abgegeben: ${v.povGiven.map(E.cardName).join(', ')}` : 'alle Trümpfe müssen mit')
       : `bekommen: ${v.povGiven.map(E.cardName).join(', ')}` + (v.povBack.length ? ` · schon zurück: ${v.povBack.map(E.cardName).join(', ')}` : '')) : '';
-  const others = R.all ? [1, 2, 3].map(r => (R.seat + r) % 4).map(q => `<div class="rv-row"><span class="rv-nm">${nm(q)}</span>${E.sortHand(it.all[q], gt).map(id => cardHTML(id, gt)).join('')}</div>`).join('') : '';
+  const others = [1, 2, 3].map(r => (R.seat + r) % 4).map(q => `<div class="rv-row"><span class="rv-nm">${nm(q)}</span>${E.sortHand(it.all[q], gt).map(id => cardHTML(id, gt)).join('')}</div>`).join('');
   const done = it.type === 'card' ? R.tricks[v.tricks.length] : null;   // how this trick ended
   const foot = it.type === 'povask' ? 'Armut mitnehmen oder nicht: Punkte im Vergleich zur besten Wahl (★), aus deiner Sicht und ohne Kartenglück; nimmt keiner mit, wird neu gegeben (zählt für die Liste nicht).'
     : it.type === 'pov' ? 'Zahl auf der Karte = wie viele Punkte es im Schnitt kostet, diese Karte abzugeben, gegenüber der besten (★) – aus deiner Sicht, ohne Kartenglück.'
@@ -739,29 +901,38 @@ function showReview() {   // chess.com-style: step through my Vorbehalt, every t
     : it.type === 'card' ? 'Zahl auf der Karte = wie viele Punkte sie im Schnitt gegenüber der besten (★) kostet – aus deiner Sicht, ohne Kartenglück, wenn danach gut weitergespielt wird.'
     : it.type === 'ann' ? 'Ansagen: was die Ansage jetzt im Schnitt bringt oder kostet (Punkte aus deiner Sicht, ohne Kartenglück). Gezeigt werden deine Ansagen und der erste Moment, in dem der Coach selbst angesagt hätte.'
     : 'Vorbehalt: Punkte für die ganze Liste im Vergleich zur besten Wahl (★) = dieses Spiel („Spiel“) + Rest der Liste („Rest“). Ein Solo jetzt erfüllt dein Pflichtsolo; ein offenes Pflichtsolo ist später etwas wert (du kannst auf ein gutes Blatt warten), kurz vor Listenende droht die Vorführung.';
-  openDialog(`<h2>Analyse</h2><p class="hint">${reviewSummary()}</p><div class="rv-strip">${strip}</div>
-    <h3>${what(it)} · ${it.type === 'resv' ? 'Vorbehalte' : gameLabel(v, meta)}</h3>${info ? `<p class="hint">${info}</p>` : ''}
+  const extraAnalysis = [
+    v.facts ? ruleHTML(it, v) : '',
+    it.type === 'card' ? signalHTML(it, R.seat, meta.names, R.team) : '',
+    it.type === 'ann' && it.pred ? `<p class="hint">${annChanceHTML(it.pred, it.legal)}</p>` : '',
+    it.type === 'card' && it.pred && !it.forced && v.facts ? trickLineHTML(it, v, R.seat) : '',
+  ].filter(Boolean).join('');
+  R.sec = R.sec || {};
+  openDialog(`<div class="rv-head">
+      <div class="row" style="justify-content:space-between;margin:0"><h2 style="margin:0">Analyse</h2>
+      ${errIdx.length ? `<button class="btn small" id="rv-err">Nächster Fehler (${errIdx.length})</button>` : '<span class="hint">Keine Fehler 🎉</span>'}</div>
+      <p class="hint" style="margin:4px 0">${reviewSummary()}</p>
+      <div class="rv-strip">${strip}</div>
+    </div>
+    <h3 style="margin-top:6px">${what(it)} · ${it.type === 'resv' ? 'Vorbehalte' : gameLabel(v, meta)}</h3>${info ? `<p class="hint">${info}</p>` : ''}
     ${table ? `<div class="rv-row rv-table">${table}</div>` : ''}
     <p class="rv-verdict"><span class="cq ${cls}">${sign}</span> Du: <b>${esc(name(it.a))}</b> – ${it.forced ? it.type === 'pov' ? 'keine Wahl (alle Trümpfe müssen abgegeben werden)' : 'keine Wahl (einzige spielbare Karte)' : word}${!it.forced && it.cost >= 0.05 ? `, kostet ${it.exact ? '' : 'ca. '}${it.cost.toFixed(1)} P. Besser: <b>${esc(name(it.best))}</b>` : ''}${it.exact && !it.forced ? ' <small class="hint">(exakt)</small>' : ''}</p>
     ${opts ? `<div class="rv-opts">${opts}</div>` : ''}
     ${it.type === 'card' && v.facts ? whyHTML(it, v, v.facts, it.pred, R.seat, meta.names) : ''}
-    ${v.facts ? ruleHTML(it, v) : ''}
-    ${it.type === 'card' ? signalHTML(it, R.seat, meta.names, R.team) : ''}
-    ${it.type === 'ann' && it.pred ? `<p class="hint">${annChanceHTML(it.pred, it.legal)}</p>` : ''}
-    ${it.type === 'card' && it.pred && !it.forced && v.facts ? trickLineHTML(it, v, R.seat) : ''}
-    ${done ? `<p class="hint">Der Stich: ${done.cards.map((id, j) => `${esc(E.cardName(id))} <small>${nm((done.leader + j) % 4)}</small>`).join(' · ')} → <b>${nm(done.winner)}</b> (${done.points} Augen)</p>` : ''}
     <div class="rv-row rv-hand">${hand}</div>
-    ${cardItem && v.facts ? `<details class="rv-facts" id="rv-facts"${R.facts !== false ? ' open' : ''}><summary>Sicher bekannt (vor deiner Karte)</summary>${factsHTML(v.facts, R.seat, meta.names)}${it.pred ? `<div class="fx fx-sub">Wahrscheinlich (aus deiner Sicht):</div>${predHTML(it.pred, v.facts, R.seat, meta.names, v.gameType)}` : ''}</details>` : ''}
-    <label class="hint rv-all"><input type="checkbox" id="rv-all"${R.all ? ' checked' : ''}> Karten der anderen zeigen (die Bewertung kennt sie nicht)</label>${others}
-    <p class="hint">${foot}</p>
-    <div class="row" style="justify-content:space-between"><span><button class="btn" id="rv-prev"${R.at ? '' : ' disabled'}>←</button> <button class="btn" id="rv-next"${R.at < R.items.length - 1 ? '' : ' disabled'}>→</button></span>
-    <span>${it.type === 'card' && it.st && canPractice() ? '<button class="btn" id="rv-play" title="Von dieser Stelle gegen dieselben Bots weiterspielen (zählt nicht)">Ab hier nachspielen</button> ' : ''}<button class="btn primary" id="rv-close">Zurück</button></span></div>`);
+    ${done ? `<p class="hint">Der Stich: ${done.cards.map((id, j) => `${esc(E.cardName(id))} <small>${nm((done.leader + j) % 4)}</small>`).join(' · ')} → <b>${nm(done.winner)}</b> (${done.points} Augen)</p>` : ''}
+    ${extraAnalysis ? `<details class="rv-details" data-sec="extra"${R.sec.extra ? ' open' : ''}><summary>Faustregeln, Signale & Stich-Chancen</summary>${extraAnalysis}</details>` : ''}
+    ${cardItem && v.facts ? `<details class="rv-details" data-sec="facts"${R.sec.facts ? ' open' : ''}><summary>Sicher bekannt & Wahrscheinlich</summary>${factsHTML(v.facts, R.seat, meta.names)}${it.pred ? `<div class="fx fx-sub">Wahrscheinlich (aus deiner Sicht):</div>${predHTML(it.pred, v.facts, R.seat, meta.names, v.gameType)}` : ''}</details>` : ''}
+    <details class="rv-details" data-sec="all"${R.sec.all ? ' open' : ''}><summary>Karten der anderen zeigen <small class="hint">(Coach kennt sie nicht)</small></summary>${others}</details>
+    <details class="rv-details" data-sec="foot"${R.sec.foot ? ' open' : ''}><summary>Wie bewertet der Coach?</summary><p class="hint" style="margin:4px 0 0">${foot}</p></details>
+    <div class="rv-foot"><div class="row" style="justify-content:space-between;margin:0"><span><button class="btn" id="rv-prev"${R.at ? '' : ' disabled'}>←</button> <button class="btn" id="rv-next"${R.at < R.items.length - 1 ? '' : ' disabled'}>→</button></span>
+    <span>${it.type === 'card' && it.st && canPractice() ? '<button class="btn" id="rv-play" title="Von dieser Stelle gegen dieselben Bots weiterspielen (zählt nicht)">Ab hier nachspielen</button> ' : ''}<button class="btn primary" id="rv-close">Zurück</button></span></div></div>`);
   if ($('rv-play')) $('rv-play').onclick = () => startPractice(it, R.seat, R.rec);
-  const go = k => { R.at = Math.max(0, Math.min(R.items.length - 1, k)); showReview(); };
+  const go = k => { R.at = Math.max(0, Math.min(R.items.length - 1, k)); showReview(); $('dlg').scrollTop = 0; };
   $('dlg').querySelectorAll('.rv-chip').forEach(b => { b.onclick = () => go(+b.dataset.k); });
   $('rv-prev').onclick = () => go(R.at - 1); $('rv-next').onclick = () => go(R.at + 1);
-  $('rv-all').onchange = e => { R.all = e.target.checked; showReview(); };
-  if ($('rv-facts')) $('rv-facts').ontoggle = () => { R.facts = $('rv-facts').open; };
+  if ($('rv-err')) $('rv-err').onclick = () => go(nextErr);
+  $('dlg').querySelectorAll('.rv-details').forEach(d => { d.ontoggle = () => { R.sec[d.dataset.sec] = d.open; }; });
   $('rv-close').onclick = () => { R.open = false; userDialog = false; closeDialog(); refresh(); };
 }
 document.addEventListener('keydown', e => { if (review && review.open && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { review.at = Math.max(0, Math.min(review.items.length - 1, review.at + (e.key === 'ArrowLeft' ? -1 : 1))); showReview(); } });
@@ -816,60 +987,142 @@ $('b-rules').onclick = () => userOpen(cfg.ruleset === 'ddv' ? `<h2>DDV-Turnierre
   Kartenverteilung, Züge, Ergebnis und Spielversion. <b>Keine Namen, keine IP-Adressen, keine Geräte-Kennung.</b>
   Online-Spiele speichert nur der Gastgeber. Abschalten: „Neu“ → Haken bei „Spiele anonym speichern“ entfernen.</p>` : ''}`);
 
+function openSettings() {
+  userDialog = true;
+  const curSkin = document.documentElement.dataset.skin || 'klar';
+  const skinBtn = (k, label) => `<button class="skin-pick" data-s="${k}" aria-pressed="${curSkin === k}"><span class="skin-dot" data-s="${k}"></span>${label}</button>`;
+  const spdBtn = (val, label) => `<button data-spd="${val}" aria-pressed="${speed === val}">${label}</button>`;
+  openDialog(`<h2>Einstellungen</h2>
+    <h3>Design</h3>
+    <div class="skin-picks">${skinBtn('klar', 'Klar')}${skinBtn('stube', 'Stube')}${skinBtn('stamm', 'Stammtisch')}</div>
+    <h3>Bot-Tempo</h3>
+    <div class="seg" id="set-spd">${spdBtn(1, 'Schnell')}${spdBtn(1.6, 'Normal')}${spdBtn(2.5, 'Langsam')}</div>
+    <h3>Bedienung & Hilfen</h3>
+    <div class="toggle-row"><label for="set-auto"><b>Stiche automatisch einsammeln</b><span class="hint">Sammelt fertige Stiche nach kurzer Pause ein (Tippen auf den Tisch oder Leertaste überspringt sofort).</span></label><input type="checkbox" id="set-auto"${autoAck ? ' checked' : ''}></div>
+    <div class="toggle-row"><label for="set-twotap"><b>Karte erst auswählen, dann spielen</b><span class="hint">Schützt vor Verklicken: erst antippen zum Hochheben, nochmal tippen zum Ausspielen.</span></label><input type="checkbox" id="set-twotap"${twoTap ? ' checked' : ''}></div>
+    <div class="toggle-row"><label for="set-q"><b>KI-Tipps anzeigen</b><span class="hint">Zeigt auf Karten/Optionen, wie wahrscheinlich die KI sie spielen würde (nur Hausregeln).</span></label><input type="checkbox" id="set-q"${showQ ? ' checked' : ''}></div>
+    ${logHere ? `<div class="toggle-row"><label for="set-log"><b>Spiele anonym speichern</b><span class="hint">Hilft, die KI zu verbessern (Karten, Züge, Ergebnis – keine Namen, keine IP).</span></label><input type="checkbox" id="set-log"${logGames ? ' checked' : ''}></div>` : ''}
+    <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn primary" id="d-close">Fertig</button></div>`);
+  $('dlg').querySelectorAll('.skin-pick').forEach(b => { b.onclick = () => setSkin(b.dataset.s); });
+  $('dlg').querySelectorAll('#set-spd button').forEach(b => {
+    b.onclick = () => { speed = +b.dataset.spd; store.set('speed', speed); $('dlg').querySelectorAll('#set-spd button').forEach(x => x.setAttribute('aria-pressed', +x.dataset.spd === speed)); };
+  });
+  $('set-auto').onchange = e => { autoAck = e.target.checked; store.set('autoAck', autoAck); };
+  $('set-twotap').onchange = e => { twoTap = e.target.checked; store.set('twoTap', twoTap); pickedCard = -1; refresh(); };
+  $('set-q').onchange = e => { showQ = e.target.checked; store.set('showQ', showQ); refresh(); };
+  if ($('set-log')) $('set-log').onchange = e => { logGames = e.target.checked; store.set('logGames', logGames); };
+  $('d-close').onclick = userClose;
+}
+$('b-settings').onclick = openSettings;
+
+let setupTab = 'local', confirmReset = false;
 function setupHTML() {
   const seatRows = [0, 1, 2, 3].map(q => `<div class="row"><input type="text" id="n${q}" value="${esc(cfg.names[q])}" maxlength="12">
     <select id="t${q}">${Object.entries(SEAT_TYPES).map(([k, l]) => `<option value="${k}"${cfg.seats[q] === k ? ' selected' : ''}>${l}</option>`).join('')}</select></div>`).join('');
-  return `<h2>Neues Spiel</h2>
-    <h3>Plätze (in Spielreihenfolge)</h3>${seatRows}
-    <p class="hint">Mehrere „Mensch“-Plätze = Gerät herumreichen. „Online-Mitspieler“ treten über einen Raum-Code bei.</p>
+  const localPane = `<h3>Plätze (in Spielreihenfolge)</h3>${seatRows}
+    <p class="hint">Mehrere „Mensch“-Plätze = Gerät herumreichen. „Online-Mitspieler“ treten über den Online-Tab bei.</p>
     <h3>Regeln</h3>
     <div class="row"><select id="rset"><option value="house"${cfg.ruleset !== 'ddv' ? ' selected' : ''}>Unsere Hausregeln</option>
       <option value="ddv"${cfg.ruleset === 'ddv' ? ' selected' : ''}>DDV-Turnierregeln</option></select>
       <label>Liste</label><input type="text" id="rlist" value="${cfg.listGames || 24}" style="width:52px" inputmode="numeric"><span class="hint">Spiele (Pflichtsolo)</span></div>
     ${logHere ? `<label class="hint" style="display:flex;gap:8px;align-items:flex-start;margin-top:8px"><input type="checkbox" id="logg"${logGames ? ' checked' : ''}>
-      <span>Spiele anonym speichern, um die KI zu verbessern (Karten, Züge, Ergebnis – keine Namen, keine IP)</span></label>` : ''}
-    <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="btn primary" id="go">Spielen</button></div>
-    <h3>Online</h3>
-    <div id="online">${onlineHTML()}</div>
-    <div class="row" style="justify-content:flex-end"><button class="btn" id="d-close">Schließen</button></div>`;
+      <span>Spiele anonym speichern, um die KI zu verbessern (Karten, Züge, Ergebnis – keine Namen, keine IP)</span></label>` : ''}`;
+  const hasActiveMatch = G && !G.practice && (G.history.length > 0 || (G.state && G.state.tricks.length > 0));
+  const goLabel = confirmReset ? 'Wirklich neu starten?' : hasActiveMatch ? 'Neue Runde starten' : 'Spielen';
+  return `<h2>Neues Spiel</h2>
+    <div class="tabs"><button class="tab${setupTab === 'local' ? ' on' : ''}" data-tab="local">Lokal / Bots</button><button class="tab${setupTab === 'online' ? ' on' : ''}" data-tab="online">Online${mode !== 'local' ? ' ●' : ''}</button></div>
+    <div id="setup-local"${setupTab === 'local' ? '' : ' hidden'}>${localPane}</div>
+    <div id="online"${setupTab === 'online' ? '' : ' hidden'}>${onlineHTML()}</div>
+    <div class="row" style="justify-content:space-between;margin-top:14px">
+      <button class="btn" id="d-close">Schließen</button>
+      ${setupTab === 'local' || mode === 'host' ? `<button class="btn primary" id="go">${goLabel}</button>` : ''}
+    </div>`;
 }
 function onlineHTML() {
   if (mode === 'host') {
     const link = location.href.split('?')[0] + '?join=' + roomCode;
     const seats = [0, 1, 2, 3].filter(q => cfg.seats[q] === 'remote');
     return `<p>Raum-Code: <span class="code">${roomCode}</span></p><div class="row"><input type="text" readonly value="${esc(link)}" style="flex:1;width:auto" id="link"><button class="btn small" id="copy">Link kopieren</button></div>
-      <ul class="lobby">${seats.map(q => `<li>Platz ${q + 1}: ${remote[q] && remote[q].open ? '✅ ' + esc(cfg.names[q]) : '⏳ wartet…'}</li>`).join('') || '<li class="hint">Stell oben mindestens einen Platz auf „Online-Mitspieler“.</li>'}</ul>`;
+      <ul class="lobby">${seats.map(q => {
+        const ok = remote[q] && remote[q].open;
+        const botBtn = !ok && G && G.cfg.seats[q] === 'remote' ? ` <button class="btn small" data-botify="${q}">Bot übernimmt</button>` : '';
+        return `<li>Platz ${q + 1}: ${ok ? '✅ ' + esc(cfg.names[q]) : '⏳ wartet…'}${botBtn}</li>`;
+      }).join('') || '<li class="hint">Stell im Tab „Lokal / Bots“ mindestens einen Platz auf „Online-Mitspieler“.</li>'}</ul>
+      <div class="row" style="margin-top:10px"><button class="btn small" id="leave-room">Raum schließen</button></div>`;
   }
-  if (mode === 'client') return `<p>Verbunden mit Raum <span class="code">${roomCode}</span> als Platz ${client.seat + 1}.</p>`;
-  return `<div class="row"><button class="btn" id="host">Raum eröffnen</button><span class="hint">oder beitreten:</span>
-      <input type="text" id="jcode" placeholder="Code" maxlength="5" style="width:80px;text-transform:uppercase"><input type="text" id="jname" placeholder="Dein Name" maxlength="12">
-      <button class="btn" id="join">Beitreten</button></div><p class="hint">Peer-to-peer über PeerJS – kein eigener Server nötig. In manchen Mobilfunk-/Firmennetzen klappt die Verbindung nicht.</p>`;
+  if (mode === 'client') return `<p>Verbunden mit Raum <span class="code">${roomCode}</span> als Platz ${client.seat + 1}.</p>
+    <div class="row" style="margin-top:10px"><button class="btn small" id="leave-room">Verbindung trennen</button></div>`;
+  return `<h3>Raum eröffnen</h3>
+    <div class="row"><button class="btn primary" id="host">Raum eröffnen</button><span class="hint">Teile danach den Link oder Code mit Freunden.</span></div>
+    <h3>Raum beitreten</h3>
+    <div class="row"><input type="text" id="jcode" placeholder="Code" maxlength="5" style="width:84px;text-transform:uppercase"><input type="text" id="jname" placeholder="Dein Name" maxlength="12" style="flex:1">
+      <button class="btn" id="join">Beitreten</button></div>
+    <p class="hint">Peer-to-peer über PeerJS – kein eigener Server nötig. In manchen Mobilfunk-/Firmennetzen klappt die Verbindung nicht.</p>`;
 }
 function readSetup() {
+  if (!$('n0')) return;
   cfg = { names: [0, 1, 2, 3].map(q => $('n' + q).value.trim() || 'Spieler ' + (q + 1)), seats: [0, 1, 2, 3].map(q => $('t' + q).value),
     ruleset: $('rset').value, listGames: Math.max(4, Math.min(200, parseInt($('rlist').value, 10) || 24)) };
   store.set('cfg', cfg);
   if ($('logg')) { logGames = $('logg').checked; store.set('logGames', logGames); }
 }
+function leaveOnline() {
+  try { if (peer) peer.destroy(); } catch (e) { /* ignore */ }
+  peer = null; roomCode = ''; remote = [null, null, null, null];
+  client = { conn: null, seat: -1, v: null, meta: null };
+  mode = 'local';
+  toast('Online-Verbindung beendet');
+  if (!G) startMatch();
+  openSetup();
+}
 function openSetup(prefillJoin) {
+  if (prefillJoin) setupTab = 'online';
+  else if (mode !== 'local') setupTab = 'online';
+  confirmReset = false;
   userDialog = true; openDialog(setupHTML());
+  wireSetup(prefillJoin);
+}
+function wireSetup(prefillJoin) {
   $('d-close').onclick = userClose;
-  $('go').onclick = () => {
+  $('dlg').querySelectorAll('.tab').forEach(t => {
+    t.onclick = () => { readSetup(); setupTab = t.dataset.tab; confirmReset = false; openDialog(setupHTML()); wireSetup(); };
+  });
+  if ($('go')) $('go').onclick = () => {
     readSetup();
     if (mode === 'client') return toast('Du bist Gast – der Gastgeber startet das Spiel.');
+    const hasActiveMatch = G && !G.practice && (G.history.length > 0 || (G.state && G.state.tricks.length > 0));
+    if (hasActiveMatch && !confirmReset) { confirmReset = true; $('go').textContent = 'Wirklich neu starten?'; return; }
     userDialog = false; closeDialog(); startMatch();
   };
   wireOnline();
-  if (prefillJoin) { $('jcode').value = prefillJoin; $('jname').focus(); }
+  if (prefillJoin && $('jcode')) { $('jcode').value = prefillJoin; $('jname').focus(); }
 }
 function wireOnline() {
-  if ($('host')) $('host').onclick = () => { readSetup(); hostRoom(); };
+  if ($('host')) $('host').onclick = () => {
+    readSetup();
+    if (!cfg.seats.includes('remote')) {
+      cfg.seats[1] = 'remote'; store.set('cfg', cfg);
+      if ($('t1')) $('t1').value = 'remote';
+      toast('Platz 2 wurde automatisch auf „Online-Mitspieler“ gestellt.');
+    }
+    hostRoom();
+  };
   if ($('join')) $('join').onclick = () => { const c = $('jcode').value.trim().toUpperCase(), n = $('jname').value.trim(); if (c && n) joinRoom(c, n); else toast('Code und Name eingeben'); };
   if ($('copy')) $('copy').onclick = () => { $('link').select(); try { navigator.clipboard.writeText($('link').value); toast('Link kopiert'); } catch (e) { document.execCommand('copy'); } };
+  if ($('leave-room')) $('leave-room').onclick = leaveOnline;
+  $('dlg').querySelectorAll('button[data-botify]').forEach(b => {
+    b.onclick = () => {
+      const q = +b.dataset.botify;
+      cfg.seats[q] = 'dmc'; store.set('cfg', cfg);
+      if (G) { G.cfg.seats[q] = 'dmc'; update(); }
+      toast(`${cfg.names[q]} wird ab jetzt von einem Bot gespielt.`);
+      refreshLobby();
+    };
+  });
   ['t0', 't1', 't2', 't3'].forEach(id => { if ($(id)) $(id).onchange = () => { readSetup(); if (mode === 'host') $('online').innerHTML = onlineHTML(), wireOnline(); }; });
 }
 function refreshLobby() { if (userDialog && $('online')) { $('online').innerHTML = onlineHTML(); wireOnline(); } }
-$('b-setup').onclick = () => openSetup();
+$('b-setup').onclick = () => { setupTab = mode !== 'local' ? 'online' : 'local'; openSetup(); };
 $('lasttrick').onclick = () => {
   const v = mode === 'client' ? client.v : G && E.view(G.state, viewSeat), meta = mode === 'client' ? client.meta : metaFor(viewSeat);
   if (!v || !v.tricks.length) return;
@@ -895,7 +1148,7 @@ function hostRoom() {
     peer.on('error', e => { toast('Online-Fehler: ' + e.type); if (e.type === 'unavailable-id') hostRoom(); });
     peer.on('connection', c => {
       c.on('data', d => hostMsg(c, d));
-      c.on('close', () => { refreshLobby(); toast('Ein Mitspieler hat die Verbindung verloren'); });
+      c.on('close', () => { refreshLobby(); toast('Ein Mitspieler hat die Verbindung verloren (unter „Neu → Online“ kann ein Bot übernehmen)'); });
     });
   });
 }
@@ -910,7 +1163,8 @@ function hostMsg(c, d) {
     refreshLobby(); toast(cfg.names[seat] + ' ist beigetreten');
     if (G) { broadcast(); renderLocal(); } else c.send({ t: 'lobby' });
   } else if (d.t === 'ack') {
-    if (remote.includes(c)) ackTrick();
+    const seat = remote.indexOf(c);
+    if (seat >= 0) ackTrick(seat);
   } else if (d.t === 'act') {
     const seat = remote.indexOf(c);
     if (seat >= 0 && G && G.cfg.seats[seat] === 'remote') { if (isAnn(d.a) && G.state.turn !== seat) arm(seat, d.a); else act(seat, d.a); }
@@ -939,8 +1193,9 @@ function joinRoom(code, name) {
 }
 
 // ---- boot -----------------------------------------------------------------------------------------
+$('status').textContent = 'Spiel wird geladen…';
 const params = new URLSearchParams(location.search), joinCode = params.get('join');
 if (params.has('demo')) cfg = Object.assign({}, cfg, { seats: ['uct-fast', 'heuristic', 'uct-fast', 'heuristic'] });   // watch bots play
-if (logHere && !store.get('logNotice', false)) { store.set('logNotice', true); setTimeout(() => toast('Spiele werden anonym gespeichert (ohne Namen/IP), um die KI zu verbessern – abschaltbar unter „Neu“.'), 1500); }
+if (logHere && !store.get('logNotice', false)) { store.set('logNotice', true); setTimeout(() => toast('Spiele werden anonym gespeichert (ohne Namen/IP), um die KI zu verbessern – abschaltbar unter „⚙“.'), 1500); }
 E.ready.then(() => { if (joinCode) openSetup(joinCode.toUpperCase()); else startMatch(); },
   e => { $('status').textContent = 'Die Spiel-Engine konnte nicht geladen werden (' + e.message + '). Bitte einen aktuellen Browser verwenden.'; });
