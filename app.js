@@ -63,7 +63,10 @@ $('b-coach').onclick = () => {
   toast(coachOn ? 'Coach an: jede spielbare Karte zeigt, wie viele Punkte sie kostet (★ = beste).' : 'Coach aus – die Analyse am Spielende gibt es trotzdem.');
   refresh();
 };
-$('practice-exit').onclick = () => { if (G && G.practice) endPractice(); };
+$('practice-exit').onclick = () => {
+  if (G && G.practice) endPractice();
+  else if (G && koehlerOn()) { cfg = Object.assign({}, cfg, { koehler: false }); store.set('cfg', cfg); userDialog = false; closeDialog(); startMatch(); }
+};
 $('mid').addEventListener('mouseenter', () => {
   hoverMid = true;
   if (G && G.pauseUntil > 0 && !G.waitAck) renderLocal();
@@ -90,8 +93,8 @@ let peer = null, roomCode = '', remote = [null, null, null, null];
 // ---- bots (web worker, main-thread fallback) ------------------------------------------------------
 let worker = null, botWaiting = null, botReq = 0, botTimer = 0;
 try {
-  worker = new Worker('worker.js?v=41');
-  worker.onmessage = e => ('coach' in e.data || 'q' in e.data || 'review' in e.data || 'preds' in e.data ? ('coach' in e.data && gotCoach(e.data), 'q' in e.data && gotQ(e.data), 'review' in e.data && gotReview(e.data), 'preds' in e.data && gotSignals(e.data)) : e.data.err ? workerBroken(e.data.err) : botWaiting && botWaiting(e.data));
+  worker = new Worker('worker.js?v=42');
+  worker.onmessage = e => 'koehler' in e.data ? gotKoehler(e.data) : ('coach' in e.data || 'q' in e.data || 'review' in e.data || 'preds' in e.data ? ('coach' in e.data && gotCoach(e.data), 'q' in e.data && gotQ(e.data), 'review' in e.data && gotReview(e.data), 'preds' in e.data && gotSignals(e.data)) : e.data.err ? workerBroken(e.data.err) : botWaiting && botWaiting(e.data));
   worker.onerror = e => { if (e.preventDefault) e.preventDefault(); workerBroken(e.message || 'worker error'); };
 } catch (e) { worker = null; }
 // the worker failed (script error, stale cached file, hang): bots continue on the main thread with the simple rules
@@ -100,6 +103,7 @@ function workerBroken(why) {
   console.warn('bot worker failed:', why); worker = null; clearTimeout(botTimer);
   toast('KI-Bot nicht verfügbar – die Bots spielen nach einfachen Regeln. Bitte Seite neu laden.');
   if (botWaiting) { botWaiting = null; if (G) { G.thinking = false; update(); } }
+  if (G && G.dealing) { G.dealing = 0; dealNormal(); }
 }
 function askBot(seat, cb) {
   const t = BOT_TYPES[G.cfg.seats[seat]], view = E.view(G.state, seat), legal = E.legalActions(G.state);
@@ -434,6 +438,9 @@ function humanSeats() { return [0, 1, 2, 3].filter(q => G.cfg.seats[q] === 'huma
 function nextGame() {
   G.gameNo++; if (!G.sameDealer) G.dealer = (G.dealer + 1) % 4;
   G.sameDealer = false;
+  if (koehlerOn()) askKoehler(); else dealNormal();
+}
+function dealNormal() {
   let duty = [false, false, false, false], forced = -1;
   if (G.rules.dutySolo) {
     if (G.listCount >= G.rules.listGames && !G.duty.some(x => x)) { G.listCount = 0; G.duty = [true, true, true, true]; }   // new list
@@ -443,15 +450,37 @@ function nextGame() {
     if (owing.length && G.rules.listGames - G.listCount <= owing.length) forced = owing[0];
   }
   const listLeft = G.rules.dutySolo ? Math.max(0, G.rules.listGames - G.listCount) : -1;   // as in training (the KI reads it)
-  G.state = E.newGame({ dealer: G.dealer, rules: G.rules, duty, forced, listLeft });
+  startGame(E.newGame({ dealer: G.dealer, rules: G.rules, duty, forced, listLeft }), { duty, forced, listLeft });
+}
+function startGame(s, { duty, forced, listLeft, hands, actions }) {   // hands, actions: a game that starts after the bidding
+  G.state = s;
   G.rec = { v: 1, site: 'v' + window.DOKO_VERSION, rules: G.cfg.ruleset === 'ddv' ? 'ddv' : 'house', listGames: G.rules.listGames, model: null,
-    dealer: G.dealer, hands: G.state.hands.map(h => h.slice()), duty, forced, listLeft, seats: G.cfg.seats.slice(), actions: [] };
+    dealer: G.dealer, hands: hands || s.hands.map(h => h.slice()), duty, forced, listLeft, seats: G.cfg.seats.slice(), actions: actions || [] };
   G.recorded = false; G.pauseUntil = 0; G.waitAck = false; G.ackBy = new Set(); G.armed = [0, 0, 0, 0];
   pickedCard = -1; lastTrickSig = ''; prevTrickIds = [];
   update();
 }
+// Köhler-Training (checkbox under "Neu", or ?koehler): in every game a KI bot plays Köhler. The worker (it has the network)
+// looks for a deal; the game starts after the bidding, nobody owes a Pflichtsolo, and it is not sent to the game log
+// (chosen deals would distort the statistics). G.dealing: id of the request while there is no new game yet.
+const KOEHLER_LIST = 12;   // "games left in the list" for the network: the middle of a list
+const koehlerOn = () => !!(worker && G.cfg.koehler && G.cfg.ruleset !== 'ddv' && G.cfg.seats.includes('dmc'));
+function askKoehler() {
+  G.dealing = ++botReq;
+  $('status').textContent = 'Suche ein Blatt für Köhler…';
+  worker.postMessage({ id: G.dealing, seed: (Math.random() * 2 ** 32) >>> 0, koehler: { rules: G.rules, dealer: G.dealer, seats: G.cfg.seats, listLeft: KOEHLER_LIST } });
+}
+function gotKoehler(d) {
+  if (!G || G.dealing !== d.id) return;   // a new round was started meanwhile
+  G.dealing = 0;
+  if (!d.koehler) { toast('Kein Köhler gefunden – normales Spiel'); dealNormal(); return; }
+  const { state, hands } = d.koehler;
+  toast(`${G.cfg.names[state.soloist]} spielt Köhler`);
+  startGame(state, { duty: [false, false, false, false], forced: -1, listLeft: KOEHLER_LIST, hands, actions: state.log.map(x => ({ s: x.seat, a: x.a })) });
+  G.rec.koehler = true;
+}
 function act(seat, a, q, model) {   // q, model: the KI bot's values for its legal moves (logged)
-  if (!G || G.state.phase === 'done' || seat !== G.state.turn || Date.now() < G.pauseUntil || G.waitAck) return;
+  if (!G || G.dealing || G.state.phase === 'done' || seat !== G.state.turn || Date.now() < G.pauseUntil || G.waitAck) return;
   const legal = E.legalActions(G.state);
   if (!legal.includes(a)) {
     if (a >= 100) return;
@@ -475,6 +504,7 @@ function act(seat, a, q, model) {   // q, model: the KI bot's values for its leg
   update();
 }
 function update() {
+  if (G.dealing) return;
   const s = G.state;
   if (s.phase === 'done' && !G.recorded && G.practice) G.recorded = true;   // a practice game counts for nothing
   if (s.phase === 'done' && !G.recorded) {
@@ -485,7 +515,7 @@ function update() {
     else if (r.dutyGame) { G.duty[s.soloist] = false; G.sameDealer = true; }
     else G.listCount++;
     r.perSeat.forEach((x, q) => { G.scores[q] += x; });
-    if (logHere && logGames && mode !== 'client' && G.cfg.seats.some(t => t === 'human' || t === 'remote'))
+    if (logHere && logGames && !G.rec.koehler && mode !== 'client' && G.cfg.seats.some(t => t === 'human' || t === 'remote'))
       sendLog(Object.assign(G.rec, { result: { perSeat: r.perSeat, gameType: s.gameType, soloist: s.soloist, redeal: !!r.redeal } }));
     if (!r.redeal) G.history.push({ gameNo: G.gameNo, gameType: s.gameType, soloist: s.soloist, bride: s.bride,
       re: [0, 1, 2, 3].filter(q => s.team[q] === 1), duty: !!r.dutyGame, winner: r.winner, value: r.value, perSeat: r.perSeat, rePts: r.re });
@@ -550,7 +580,7 @@ function holdTrick() {
   update();
 }
 function canUndo() {
-  if (!G || mode !== 'local' || G.thinking || G.waitAck || Date.now() < G.pauseUntil) return false;
+  if (!G || G.dealing || mode !== 'local' || G.thinking || G.waitAck || Date.now() < G.pauseUntil) return false;
   if (humanSeats().length !== 1 || G.state.phase !== 'play' || G.state.turn !== viewSeat) return false;
   return G.rec.actions.some(x => x.s === viewSeat && x.a < E.ACT_ANN);
 }
@@ -577,7 +607,7 @@ function metaFor(seat) {
     pause: Date.now() < G.pauseUntil || G.waitAck || holding, holding, ack: G.waitAck, me: seat, host: mode !== 'client', thinking: G.thinking, armed: G.armed[seat] };
 }
 function renderLocal() {
-  if (mode === 'client' || !G) return;
+  if (mode === 'client' || !G || G.dealing) return;
   render(E.view(G.state, viewSeat), metaFor(viewSeat));
 }
 function humanAct(a) {
@@ -673,8 +703,11 @@ function render(v, meta) {
   // practice mode banner
   const pbar = $('practice-bar');
   const inPractice = !!(G && G.practice && mode !== 'client');
-  pbar.hidden = !inPractice;
+  const inKoehler = !!(G && !inPractice && mode !== 'client' && koehlerOn());
+  pbar.hidden = !inPractice && !inKoehler;
   if (inPractice) $('practice-txt').textContent = `Übungsspiel ab Stich ${G.practice.it.v.tricks.length + 1} – zählt nicht`;
+  if (inKoehler) $('practice-txt').textContent = 'Köhler-Training: in jedem Spiel spielt ein Bot Köhler';
+  $('practice-exit').textContent = inKoehler ? 'Training beenden' : 'Übung beenden';
   // coach header availability
   const coachOk = mode !== 'client' && !(v.rules && v.rules.withNines);
   $('b-coach').style.opacity = coachOk ? '' : '.5';
@@ -1048,6 +1081,8 @@ function setupHTML() {
     <div class="row"><select id="rset"><option value="house"${cfg.ruleset !== 'ddv' ? ' selected' : ''}>Unsere Hausregeln</option>
       <option value="ddv"${cfg.ruleset === 'ddv' ? ' selected' : ''}>DDV-Turnierregeln</option></select>
       <label>Liste</label><input type="text" id="rlist" value="${cfg.listGames || 24}" style="width:52px" inputmode="numeric"><span class="hint">Spiele (Pflichtsolo)</span></div>
+    <label style="display:flex;gap:8px;align-items:flex-start;margin-top:10px"><input type="checkbox" id="koe"${cfg.koehler ? ' checked' : ''}>
+      <span><b>Köhler-Training</b><br><span class="hint">In jedem Spiel spielt ein KI-Bot Köhler und du verteidigst. Nur mit Hausregeln und mindestens einem KI-Bot; ohne Pflichtsolo, wird nicht gespeichert.</span></span></label>
     ${logHere ? `<label class="hint" style="display:flex;gap:8px;align-items:flex-start;margin-top:8px"><input type="checkbox" id="logg"${logGames ? ' checked' : ''}>
       <span>Spiele anonym speichern, um die KI zu verbessern (Karten, Züge, Ergebnis – keine Namen, keine IP)</span></label>` : ''}`;
   const hasActiveMatch = G && !G.practice && (G.history.length > 0 || (G.state && G.state.tricks.length > 0));
@@ -1085,7 +1120,7 @@ function onlineHTML() {
 function readSetup() {
   if (!$('n0')) return;
   cfg = { names: [0, 1, 2, 3].map(q => $('n' + q).value.trim() || 'Spieler ' + (q + 1)), seats: [0, 1, 2, 3].map(q => $('t' + q).value),
-    ruleset: $('rset').value, listGames: Math.max(4, Math.min(200, parseInt($('rlist').value, 10) || 24)) };
+    koehler: $('koe').checked, ruleset: $('rset').value, listGames: Math.max(4, Math.min(200, parseInt($('rlist').value, 10) || 24)) };
   store.set('cfg', cfg);
   if ($('logg')) { logGames = $('logg').checked; store.set('logGames', logGames); }
 }
@@ -1147,7 +1182,7 @@ function wireOnline() {
 function refreshLobby() { if (userDialog && $('online')) { $('online').innerHTML = onlineHTML(); wireOnline(); } }
 $('b-setup').onclick = () => { setupTab = mode !== 'local' ? 'online' : 'local'; openSetup(); };
 $('lasttrick').onclick = () => {
-  const v = mode === 'client' ? client.v : G && E.view(G.state, viewSeat), meta = mode === 'client' ? client.meta : metaFor(viewSeat);
+  const v = mode === 'client' ? client.v : G && !G.dealing && E.view(G.state, viewSeat), meta = mode === 'client' ? client.meta : metaFor(viewSeat);
   if (!v || !v.tricks.length) return;
   const t = v.tricks[v.tricks.length - 1];
   userOpen(`<h2>Letzter Stich</h2><div class="row">${t.cards.map((id, j) => `<div style="text-align:center;font-size:12px">${cardHTML(id, v.gameType)}${esc(meta.names[(t.leader + j) % 4])}</div>`).join('')}</div><p>→ ${esc(meta.names[t.winner])} (${t.points} Augen)</p>`);
@@ -1190,11 +1225,11 @@ function hostMsg(c, d) {
     if (seat >= 0) ackTrick(seat);
   } else if (d.t === 'act') {
     const seat = remote.indexOf(c);
-    if (seat >= 0 && G && G.cfg.seats[seat] === 'remote') { if (isAnn(d.a) && G.state.turn !== seat) arm(seat, d.a); else act(seat, d.a); }
+    if (seat >= 0 && G && !G.dealing && G.cfg.seats[seat] === 'remote') { if (isAnn(d.a) && G.state.turn !== seat) arm(seat, d.a); else act(seat, d.a); }
   }
 }
 function broadcast() {
-  if (mode !== 'host' || !G) return;
+  if (mode !== 'host' || !G || G.dealing) return;
   for (let q = 0; q < 4; q++) if (remote[q] && remote[q].open && G.cfg.seats[q] === 'remote')
     remote[q].send({ t: 'state', v: E.view(G.state, q), meta: Object.assign(metaFor(q), { host: false }) });
 }
@@ -1218,6 +1253,7 @@ function joinRoom(code, name) {
 // ---- boot -----------------------------------------------------------------------------------------
 $('status').textContent = 'Spiel wird geladen…';
 const params = new URLSearchParams(location.search), joinCode = params.get('join');
+if (params.has('koehler')) cfg = Object.assign({}, cfg, { koehler: true, ruleset: 'house' });
 if (params.has('demo')) cfg = Object.assign({}, cfg, { seats: ['uct-fast', 'heuristic', 'uct-fast', 'heuristic'] });   // watch bots play
 if (logHere && !store.get('logNotice', false)) { store.set('logNotice', true); setTimeout(() => toast('Spiele werden anonym gespeichert (ohne Namen/IP), um die KI zu verbessern – abschaltbar unter „⚙“.'), 1500); }
 E.ready.then(() => { if (joinCode) openSetup(joinCode.toUpperCase()); else startMatch(); },
