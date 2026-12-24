@@ -29,8 +29,7 @@ const rulesOf = c => Object.assign({}, c.ruleset === 'ddv' ? E.DEFAULT_RULES : E
 // display prefs: design (skin), bot speed, auto-collect tricks, 2-tap card play, coach/Q
 let speed = Math.max(1, store.get('speed', 1.6));   // 1 = fastest offered
 let autoAck = store.get('autoAck', true);           // auto-collect completed tricks after a short pause (tap table to skip)
-const isTouch = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
-let twoTap = store.get('twoTap', isTouch);          // first tap selects card, second tap plays it
+let twoTap = store.get('twoTap', false);            // opt-in: first tap selects card, second tap plays it
 let coachOn = store.get('coachLive', false);        // live: the coach's cost in points on each of my cards (the review after a game works without it)
 let showQ = store.get('showQ', false);              // show the network's opinion (expected points, or % for a policy network) next to my options
 
@@ -93,7 +92,7 @@ let peer = null, roomCode = '', remote = [null, null, null, null];
 // ---- bots (web worker, main-thread fallback) ------------------------------------------------------
 let worker = null, botWaiting = null, botReq = 0, botTimer = 0;
 try {
-  worker = new Worker('worker.js?v=42');
+  worker = new Worker('worker.js?v=43');
   worker.onmessage = e => 'koehler' in e.data ? gotKoehler(e.data) : ('coach' in e.data || 'q' in e.data || 'review' in e.data || 'preds' in e.data ? ('coach' in e.data && gotCoach(e.data), 'q' in e.data && gotQ(e.data), 'review' in e.data && gotReview(e.data), 'preds' in e.data && gotSignals(e.data)) : e.data.err ? workerBroken(e.data.err) : botWaiting && botWaiting(e.data));
   worker.onerror = e => { if (e.preventDefault) e.preventDefault(); workerBroken(e.message || 'worker error'); };
 } catch (e) { worker = null; }
