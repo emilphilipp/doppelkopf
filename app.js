@@ -50,7 +50,7 @@ function setSkin(k) {
 setSkin(document.documentElement.dataset.skin || 'klar');
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && userDialog) { e.preventDefault(); if (review && review.open) { review.open = false; } userClose(); return; }
-  if ((e.key === 'Enter' || e.key === ' ') && !$('ov').classList.contains('on') && G && (G.waitAck || Date.now() < G.pauseUntil)) { e.preventDefault(); ackTrick(); }
+  if ((e.key === 'Enter' || e.key === ' ') && !$('ov').classList.contains('on') && G && (G.waitAck || G.pauseUntil > 0)) { e.preventDefault(); ackTrick(); }
 });
 $('ov').onclick = e => { if (e.target === $('ov') && userDialog) { if (review && review.open) review.open = false; userClose(); } };
 $('b-coach').setAttribute('aria-pressed', coachOn);
@@ -64,11 +64,23 @@ $('b-coach').onclick = () => {
   refresh();
 };
 $('practice-exit').onclick = () => { if (G && G.practice) endPractice(); };
+$('mid').addEventListener('mouseenter', () => {
+  hoverMid = true;
+  if (G && G.pauseUntil > 0 && !G.waitAck) renderLocal();
+});
+$('mid').addEventListener('mouseleave', () => {
+  hoverMid = false;
+  if (G && G.pauseUntil > 0 && !G.waitAck) {
+    if (Date.now() >= G.pauseUntil) { G.pauseUntil = 0; update(); }
+    else renderLocal();
+  }
+});
 
 let mode = 'local';          // 'local' | 'host' | 'client'
 let G = null;                // match state (local / host)
 let viewSeat = 0, coverFor = -1, userDialog = false;
 let pickedCard = -1;         // for twoTap mode
+let hoverMid = false;        // mouse hovering over the trick in the middle holds auto-collect
 let lastTrickSig = '', prevTrickIds = [];   // to animate only newly played trick cards
 let pendingCallouts = [];                   // [{ q, txt }] popped once on the seat without re-triggering on re-render
 let seenAnn = 0, seenSchwein = -1, seenResv = [null, null, null, null], seenGameNo = -1;
@@ -478,7 +490,9 @@ function update() {
     if (!r.redeal) G.history.push({ gameNo: G.gameNo, gameType: s.gameType, soloist: s.soloist, bride: s.bride,
       re: [0, 1, 2, 3].filter(q => s.team[q] === 1), duty: !!r.dutyGame, winner: r.winner, value: r.value, perSeat: r.perSeat, rePts: r.re });
   }
-  const pause = Date.now() < G.pauseUntil || G.waitAck;
+  if (G.pauseUntil > 0 && Date.now() >= G.pauseUntil && !hoverMid) G.pauseUntil = 0;
+  const holding = hoverMid && G.pauseUntil > 0;
+  const pause = Date.now() < G.pauseUntil || G.waitAck || holding;
   if (!pause && s.phase === 'play' && !isBot(G.cfg.seats[s.turn]) && autoAnn()) return;
   // which seat does this screen show? (not switched while the finished trick waits for confirmation)
   const humans = humanSeats();
@@ -487,8 +501,8 @@ function update() {
   }
   broadcast();
   renderLocal();
-  if (G.waitAck) return;
-  if (pause) { setTimeout(update, G.pauseUntil - Date.now() + 10); return; }
+  if (G.waitAck || (holding && Date.now() >= G.pauseUntil)) return;
+  if (pause) { setTimeout(update, Math.max(20, G.pauseUntil - Date.now() + 10)); return; }
   if (s.phase === 'done') return;
   const t = G.cfg.seats[s.turn];
   if (isBot(t) && !G.thinking) {
@@ -526,9 +540,14 @@ function ackTrick(fromSeat) {
       if (!need.every(q => G.ackBy.has(q))) { broadcast(); renderLocal(); return; }
     }
     G.waitAck = false; G.ackBy = new Set(); update();
-  } else if (Date.now() < G.pauseUntil) {
+  } else if (G.pauseUntil > 0) {
     G.pauseUntil = 0; update();
   }
+}
+function holdTrick() {
+  if (!G || mode === 'client') return;
+  G.waitAck = true; G.pauseUntil = 0; G.ackBy = new Set();
+  update();
 }
 function canUndo() {
   if (!G || mode !== 'local' || G.thinking || G.waitAck || Date.now() < G.pauseUntil) return false;
@@ -552,9 +571,10 @@ function undoMove() {
   update();
 }
 function metaFor(seat) {
+  const holding = hoverMid && G.pauseUntil > 0;
   return { names: G.cfg.names, seats: G.cfg.seats, scores: G.scores, history: G.history, gameNo: G.gameNo,
     listCount: G.listCount, listGames: G.rules.listGames,
-    pause: Date.now() < G.pauseUntil || G.waitAck, ack: G.waitAck, me: seat, host: mode !== 'client', thinking: G.thinking, armed: G.armed[seat] };
+    pause: Date.now() < G.pauseUntil || G.waitAck || holding, holding, ack: G.waitAck, me: seat, host: mode !== 'client', thinking: G.thinking, armed: G.armed[seat] };
 }
 function renderLocal() {
   if (mode === 'client' || !G) return;
@@ -721,7 +741,8 @@ function render(v, meta) {
   const qCard = {}; if (qv) legal.forEach((a, i) => { if (a < 100) qCard[a >> 1] = qBadge(qv[i], qv[i] === qBest); });
   let status = '';
   if (v.phase === 'done') status = 'Spiel vorbei';
-  else if (meta.pause) status = `${esc(meta.names[v.tricks[v.tricks.length - 1].winner])} bekommt den Stich` + (meta.ack ? '' : ' <small>(Tippen zum Überspringen)</small>');
+  else if (meta.pause) status = `${esc(meta.names[v.tricks[v.tricks.length - 1].winner])} bekommt den Stich` +
+    (meta.ack ? '' : meta.holding ? ' <small>(gehalten – Maus wegbewegen oder klicken)</small>' : ' <small>(Tippen zum Überspringen)</small>');
   else if (myTurn) status = v.phase === 'reserve' ? (v.forced === me ? '<b>Vorführung:</b> <small>du musst jetzt dein Pflichtsolo spielen</small>' : '<b>Vorbehalt?</b> <small>Gesund = normales Spiel</small>')
     : v.phase === 'povGive' ? `<b>Armut:</b> <small>gib ${3 - v.povGiven.length} Karte(n) ab – alle Trümpfe zuerst</small>`
     : v.phase === 'povAsk' ? `<b>${esc(meta.names[v.poor])} hat Armut</b> <small>(${v.povTrumps[0]} Trumpf) – mitnehmen?</small>`
@@ -752,12 +773,14 @@ function render(v, meta) {
   $('status').innerHTML = status;
   const canAck = meta.ack && (mode === 'client' || meta.seats[me] === 'human');
   const canSkip = meta.pause && !meta.ack && mode !== 'client';
-  if (canAck) acts = '<button class="btn primary" id="ack">Weiter</button>';
+  if (canAck) acts = '<button class="btn primary" id="ack">▶ Weiter</button>';
+  else if (canSkip) acts = '<button class="btn small" id="hold" title="Stich anhalten, bis du auf Weiter klickst">⏸ Pausieren</button>';
   $('actions').innerHTML = acts;
-  $('mid').onclick = canAck || canSkip ? () => ackTrick(me) : null;
+  $('mid').onclick = canAck || canSkip ? e => { if (!e.target.closest('button')) ackTrick(me); } : null;
   $('mid').classList.toggle('ackable', canAck || canSkip);
   $('actions').querySelectorAll('button[data-a]').forEach(b => { b.onclick = () => humanAct(+b.dataset.a); });
   if (canAck && $('ack')) $('ack').onclick = () => ackTrick(me);
+  if (canSkip && $('hold')) $('hold').onclick = holdTrick;
   if ($('b-solo')) $('b-solo').onclick = () => openSoloPicker(soli, v, qOf, coachOf);
   if ($('b-undo')) $('b-undo').onclick = undoMove;
 
