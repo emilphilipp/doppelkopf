@@ -92,7 +92,7 @@ let peer = null, roomCode = '', remote = [null, null, null, null];
 // ---- bots (web worker, main-thread fallback) ------------------------------------------------------
 let worker = null, botWaiting = null, botReq = 0, botTimer = 0;
 try {
-  worker = new Worker('worker.js?v=43');
+  worker = new Worker('worker.js?v=44');
   worker.onmessage = e => 'koehler' in e.data ? gotKoehler(e.data) : ('coach' in e.data || 'q' in e.data || 'review' in e.data || 'preds' in e.data ? ('coach' in e.data && gotCoach(e.data), 'q' in e.data && gotQ(e.data), 'review' in e.data && gotReview(e.data), 'preds' in e.data && gotSignals(e.data)) : e.data.err ? workerBroken(e.data.err) : botWaiting && botWaiting(e.data));
   worker.onerror = e => { if (e.preventDefault) e.preventDefault(); workerBroken(e.message || 'worker error'); };
 } catch (e) { worker = null; }
@@ -603,7 +603,7 @@ function metaFor(seat) {
   const holding = hoverMid && G.pauseUntil > 0;
   return { names: G.cfg.names, seats: G.cfg.seats, scores: G.scores, history: G.history, gameNo: G.gameNo,
     listCount: G.listCount, listGames: G.rules.listGames,
-    pause: Date.now() < G.pauseUntil || G.waitAck || holding, holding, ack: G.waitAck, me: seat, host: mode !== 'client', thinking: G.thinking, armed: G.armed[seat] };
+    pause: Date.now() < G.pauseUntil || G.waitAck || holding, holding, ack: G.waitAck, acked: G.ackBy && G.ackBy.has(seat), me: seat, host: mode !== 'client', thinking: G.thinking, armed: G.armed[seat] };
 }
 function renderLocal() {
   if (mode === 'client' || !G || G.dealing) return;
@@ -774,7 +774,7 @@ function render(v, meta) {
   let status = '';
   if (v.phase === 'done') status = 'Spiel vorbei';
   else if (meta.pause) status = `${esc(meta.names[v.tricks[v.tricks.length - 1].winner])} bekommt den Stich` +
-    (meta.ack ? '' : meta.holding ? ' <small>(gehalten – Maus wegbewegen oder klicken)</small>' : ' <small>(Tippen zum Überspringen)</small>');
+    (meta.ack ? '' : mode === 'client' ? '' : meta.holding ? ' <small>(gehalten – Maus wegbewegen oder klicken)</small>' : ' <small>(Tippen zum Überspringen)</small>');
   else if (myTurn) status = v.phase === 'reserve' ? (v.forced === me ? '<b>Vorführung:</b> <small>du musst jetzt dein Pflichtsolo spielen</small>' : '<b>Vorbehalt?</b> <small>Gesund = normales Spiel</small>')
     : v.phase === 'povGive' ? `<b>Armut:</b> <small>gib ${3 - v.povGiven.length} Karte(n) ab – alle Trümpfe zuerst</small>`
     : v.phase === 'povAsk' ? `<b>${esc(meta.names[v.poor])} hat Armut</b> <small>(${v.povTrumps[0]} Trumpf) – mitnehmen?</small>`
@@ -805,13 +805,13 @@ function render(v, meta) {
   $('status').innerHTML = status;
   const canAck = meta.ack && (mode === 'client' || meta.seats[me] === 'human');
   const canSkip = meta.pause && !meta.ack && mode !== 'client';
-  if (canAck) acts = '<button class="btn primary" id="ack">▶ Weiter</button>';
+  if (canAck) acts = meta.acked ? '<button class="btn" id="ack" disabled>Warte auf andere…</button>' : '<button class="btn primary" id="ack">▶ Weiter</button>';
   else if (canSkip) acts = '<button class="btn small" id="hold" title="Stich anhalten, bis du auf Weiter klickst">⏸ Pausieren</button>';
   $('actions').innerHTML = acts;
-  $('mid').onclick = canAck || canSkip ? e => { if (!e.target.closest('button')) ackTrick(me); } : null;
-  $('mid').classList.toggle('ackable', canAck || canSkip);
+  $('mid').onclick = (canAck && !meta.acked) || canSkip ? e => { if (!e.target.closest('button')) ackTrick(me); } : null;
+  $('mid').classList.toggle('ackable', (canAck && !meta.acked) || canSkip);
   $('actions').querySelectorAll('button[data-a]').forEach(b => { b.onclick = () => humanAct(+b.dataset.a); });
-  if (canAck && $('ack')) $('ack').onclick = () => ackTrick(me);
+  if (canAck && !meta.acked && $('ack')) $('ack').onclick = () => ackTrick(me);
   if (canSkip && $('hold')) $('hold').onclick = holdTrick;
   if ($('b-solo')) $('b-solo').onclick = () => openSoloPicker(soli, v, qOf, coachOf);
   if ($('b-undo')) $('b-undo').onclick = undoMove;
@@ -1019,7 +1019,7 @@ $('b-scores').onclick = () => {
     return `<tr><td>${h.gameNo}</td><td>${type}</td>${cum.map((c, q) => `<td class="${h.perSeat[q] > 0 ? 'pos' : 'neg'}">${c}</td>`).join('')}</tr>`; }).join('');
   userOpen(`<h2>Spielliste</h2><table class="res"><tr><td></td><td></td>${[0, 1, 2, 3].map(q => `<td><b>${nm(q)}</b></td>`).join('')}</tr>${rows || '<tr><td colspan=6 class="hint">Noch keine Spiele.</td></tr>'}</table>`);
 };
-$('b-rules').onclick = () => userOpen(cfg.ruleset === 'ddv' ? `<h2>DDV-Turnierregeln (vereinfacht)</h2>
+$('b-rules').onclick = () => userOpen((mode === 'client' && client.v && client.v.rules ? client.v.rules.withNines : cfg.ruleset === 'ddv') ? `<h2>DDV-Turnierregeln (vereinfacht)</h2>
   <h3>Trumpf</h3><p>♥10 (Dulle) · ♣D ♠D ♥D ♦D · ♣B ♠B ♥B ♦B · ♦A ♦10 ♦K ♦9. Fehlfarben: A 10 K 9 (♥: A K 9). Gleiche Karten: die erste sticht.</p>
   <h3>Parteien</h3><p>Kreuz-Dame = <b>Re</b> (121 Augen nötig), sonst <b>Kontra</b> (120). Beide Kreuz-Damen: Hochzeit oder stille Hochzeit.</p>
   <h3>Wertung</h3><p>Gewonnen · gegen die Alten · unter 90/60/30/schwarz · Re/Kontra je 2 · Absagen · Doppelkopf, Fuchs, Karlchen. Solo ×3.</p>
@@ -1128,8 +1128,14 @@ function leaveOnline() {
   peer = null; roomCode = ''; remote = [null, null, null, null];
   client = { conn: null, seat: -1, v: null, meta: null };
   mode = 'local';
+  // replace any remaining remote seats with bots so local play doesn't hang
+  let changed = false;
+  cfg.seats = cfg.seats.map(s => s === 'remote' ? (changed = true, 'dmc') : s);
+  if (changed) store.set('cfg', cfg);
+  if (G) { G.cfg.seats = G.cfg.seats.map(s => s === 'remote' ? 'dmc' : s); update(); }
   toast('Online-Verbindung beendet');
   if (!G) startMatch();
+  setupTab = 'local';
   openSetup();
 }
 function openSetup(prefillJoin) {
@@ -1178,7 +1184,11 @@ function wireOnline() {
   });
   ['t0', 't1', 't2', 't3'].forEach(id => { if ($(id)) $(id).onchange = () => { readSetup(); if (mode === 'host') $('online').innerHTML = onlineHTML(), wireOnline(); }; });
 }
-function refreshLobby() { if (userDialog && $('online')) { $('online').innerHTML = onlineHTML(); wireOnline(); } }
+function refreshLobby() {
+  if (!userDialog || !$('online')) return;
+  if (mode === 'host' && !$('go')) { openDialog(setupHTML()); wireSetup(); }
+  else { $('online').innerHTML = onlineHTML(); wireOnline(); }
+}
 $('b-setup').onclick = () => { setupTab = mode !== 'local' ? 'online' : 'local'; openSetup(); };
 $('lasttrick').onclick = () => {
   const v = mode === 'client' ? client.v : G && !G.dealing && E.view(G.state, viewSeat), meta = mode === 'client' ? client.meta : metaFor(viewSeat);
@@ -1198,11 +1208,17 @@ function loadPeer(cb) {
   document.head.appendChild(sc);
 }
 function hostRoom() {
+  if ($('host')) { $('host').disabled = true; $('host').textContent = 'Eröffne Raum…'; }
   loadPeer(() => {
+    try { if (peer) peer.destroy(); } catch (e) { /* ignore */ }
     roomCode = Array.from({ length: 4 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[(Math.random() * 24) | 0]).join('');
     peer = new Peer(PEER_PREFIX + roomCode.toLowerCase());
     peer.on('open', () => { mode = 'host'; refreshLobby(); toast('Raum ' + roomCode + ' offen'); });
-    peer.on('error', e => { toast('Online-Fehler: ' + e.type); if (e.type === 'unavailable-id') hostRoom(); });
+    peer.on('error', e => {
+      if ($('host')) { $('host').disabled = false; $('host').textContent = 'Raum eröffnen'; }
+      toast('Online-Fehler: ' + e.type);
+      if (e.type === 'unavailable-id') hostRoom();
+    });
     peer.on('connection', c => {
       c.on('data', d => hostMsg(c, d));
       c.on('close', () => { refreshLobby(); toast('Ein Mitspieler hat die Verbindung verloren (unter „Neu → Online“ kann ein Bot übernehmen)'); });
@@ -1233,18 +1249,25 @@ function broadcast() {
     remote[q].send({ t: 'state', v: E.view(G.state, q), meta: Object.assign(metaFor(q), { host: false }) });
 }
 function joinRoom(code, name) {
+  const resetBtn = () => { if ($('join')) { $('join').disabled = false; $('join').textContent = 'Beitreten'; } };
+  if ($('join')) { $('join').disabled = true; $('join').textContent = 'Verbinde…'; }
   loadPeer(() => {
+    try { if (peer) peer.destroy(); } catch (e) { /* ignore */ }
     peer = new Peer();
-    peer.on('error', e => toast('Online-Fehler: ' + e.type));
+    let opened = false;
+    const tout = setTimeout(() => {
+      if (!opened) { resetBtn(); toast('Verbindung dauert zu lange – evtl. blockiert das Netz (Mobilfunk/Firewall) oder der Code stimmt nicht.'); }
+    }, 12000);
+    peer.on('error', e => { clearTimeout(tout); resetBtn(); toast('Online-Fehler: ' + e.type); });
     peer.on('open', () => {
       const c = peer.connect(PEER_PREFIX + code.toLowerCase(), { reliable: true });
-      c.on('open', () => { c.send({ t: 'hello', name }); });
+      c.on('open', () => { opened = true; clearTimeout(tout); c.send({ t: 'hello', name }); });
       c.on('data', d => {
         if (d.t === 'seat') { mode = 'client'; roomCode = code; client.conn = c; client.seat = d.seat; G = null; userDialog = false; closeDialog(); toast('Verbunden – Platz ' + (d.seat + 1)); $('status').textContent = 'Warte auf den Gastgeber…'; }
-        else if (d.t === 'full') toast('Raum ist voll');
+        else if (d.t === 'full') { resetBtn(); toast('Raum ist voll'); }
         else if (d.t === 'state') { client.v = d.v; client.meta = d.meta; render(d.v, d.meta); }
       });
-      c.on('close', () => toast('Verbindung zum Gastgeber getrennt'));
+      c.on('close', () => { resetBtn(); toast('Verbindung zum Gastgeber getrennt'); });
     });
   });
 }
